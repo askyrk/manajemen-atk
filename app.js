@@ -1,7 +1,10 @@
 // ==========================================
 // INISIALISASI SUPABASE & STATE GLOBAL
 // ==========================================
-const db = window.supabase.createClient(SUPABASE_URL, SUPABASE_KEY);
+const db = window.supabase.createClient(SUPABASE_URL, SUPABASE_KEY, supplySso.options);
+
+document.getElementById('login-sso').href =
+  'https://account.veropsa.com/?next=' + encodeURIComponent(window.location.origin);
 
 let state = {
   user: null,
@@ -130,8 +133,7 @@ function calculateAutoSellSubtotal(itemId, partnerId, inputQty, inputUnit, facto
 async function checkSession() {
   const { data: { session } } = await db.auth.getSession();
   if (session) {
-    state.user = session.user;
-    showApp();
+    await showApp();
   } else {
     showLogin();
   }
@@ -168,7 +170,7 @@ document.getElementById('login-form').addEventListener('submit', async (e) => {
   const email = document.getElementById('login-email').value.trim();
   const password = document.getElementById('login-password').value;
 
-  const { data, error } = await db.auth.signInWithPassword({ email, password });
+  const { error } = await db.auth.signInWithPassword({ email, password });
   btn.disabled = false;
   btn.textContent = 'Masuk ke Sistem →';
 
@@ -177,14 +179,16 @@ document.getElementById('login-form').addEventListener('submit', async (e) => {
     errEl.classList.remove('hidden');
     return;
   }
-  state.user = data.user;
-  showApp();
+  await showApp();
 });
 
 async function logout() {
-  await db.auth.signOut();
-  state.user = null;
-  showLogin();
+  try {
+    await db.auth.signOut();
+  } finally {
+    supplySso.clearSession(SUPABASE_URL);
+    window.location.reload();
+  }
 }
 
 document.getElementById('mobile-menu-toggle').addEventListener('click', () => {
@@ -3228,10 +3232,8 @@ async function saveUserPermissions(userId) {
 // Guard showApp: Cek status aktif & muat profil izin dari Supabase
 const _origShowAppRBAC = showApp;
 showApp = async function (...args) {
-  const { data: authData } = await db.auth.getUser();
-  const activeUser = state.user || args[0] || authData?.user;
+  const activeUser = state.user;
   if (!activeUser) return;
-  state.user = activeUser;
 
   const { data: profile, error } = await db
     .from('user_profiles')
@@ -3239,19 +3241,11 @@ showApp = async function (...args) {
     .eq('id', activeUser.id)
     .maybeSingle();
 
-  if (error) {
-    await db.auth.signOut();
-    showToast('Error profil DB: ' + error.message, 'error');
-    document.getElementById('app-screen')?.classList.add('hidden');
-    document.getElementById('login-screen')?.classList.remove('hidden');
-    return;
-  }
-
-  if (!profile || !profile.is_active) {
-    await db.auth.signOut();
-    showToast('Akun Anda belum aktif / menunggu persetujuan Admin.', 'error');
-    document.getElementById('app-screen')?.classList.add('hidden');
-    document.getElementById('login-screen')?.classList.remove('hidden');
+  // Penolakan akses Supply tidak boleh mengakhiri sesi portal lain.
+  if (error || !profile || !profile.is_active) {
+    showSupplyBlockedOverlay('Akses Supply Dibatasi', error
+      ? 'Gagal memuat profil. Muat ulang halaman untuk mencoba lagi.'
+      : 'Akun Anda belum aktif / menunggu persetujuan Admin.');
     return;
   }
 
@@ -4198,7 +4192,7 @@ function showSupplyBlockedOverlay(title, message) {
       <p class="font-mono text-[10px] uppercase tracking-widest text-red-600 font-bold">Akses Dibatasi</p>
       <h2 class="text-xl font-extrabold uppercase">${escapeHtml(title)}</h2>
       <p class="font-mono text-xs text-neutral-600">${escapeHtml(message)}</p>
-      <button type="button" onclick="db.auth.signOut().then(() => location.reload())"
+      <button type="button" onclick="logout()"
         class="mt-2 bg-neutral-900 text-white px-4 py-2 font-mono text-xs uppercase font-bold">
         Keluar Akun
       </button>
@@ -4261,8 +4255,12 @@ async function preloadSupplyBranding() {
 // Muat data perusahaan aktif milik user dari user_roles + companies
 async function loadActiveSupplyTenant() {
   const { data: authData } = await db.auth.getUser();
-  const activeUser = state.user || authData?.user;
-  if (!activeUser) return false;
+  // Gunakan identitas terverifikasi untuk kueri tenant dan profil.
+  const activeUser = authData?.user;
+  if (!activeUser) {
+    showLogin();
+    return false;
+  }
   state.user = activeUser;
 
   const { data: roles, error } = await db
