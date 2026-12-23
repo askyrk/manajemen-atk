@@ -584,7 +584,7 @@
   </style>
   <style>
     /* Pengaman UI jika izin hapus transaksi dimatikan */
-    body.no-delete-tx button[onclick^="deleteTransaction"] {
+    body.no-delete-tx #tx-history-body button[data-action="delete"] {
       display: none !important;
     }
     /* Pengaman UI jika izin lihat harga/HPP dimatikan */
@@ -1833,7 +1833,7 @@
   </div>
   <script src="config.js"></script>
   <script src="supply-sso.js?v=1"></script>
-  <script src="app.js?v=4"></script>
+  <script src="app.js?v=5"></script>
   <script src="ocr-nota.js"></script>
   <!-- MODAL DAFTAR AKUN STAF -->
   <div id="modal-register" class="hidden fixed inset-0 bg-black/60 z-50 flex items-center justify-center p-4">

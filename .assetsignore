@@ -10,3 +10,7 @@ worker.js
 wrangler.toml
 wrangler.jsonc
 README.md
+*.sql
+*.bak
+*.log
+*.dump

@@ -64,7 +64,7 @@ function getLocalDateString(date = new Date()) {
 }
 
 function escapeHtml(str) {
-  return String(str || '').replace(/[&<>"']/g, m => ({
+  return String(str ?? '').replace(/[&<>"']/g, m => ({
     '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
   }[m]));
 }
@@ -82,7 +82,7 @@ function showToast(message, type = 'info') {
   }, 3500);
 }
 
-function formatStockBreakdown(item) {
+function formatStockBreakdown(item, plain = false) {
   const total = Number(item.current_stock) || 0;
   const baseUnit = item.base_unit || 'PCS';
   const units = (item.item_units || [])
@@ -90,7 +90,8 @@ function formatStockBreakdown(item) {
     .sort((a, b) => Number(b.conversion_factor) - Number(a.conversion_factor));
 
   if (total === 0 || units.length === 0) {
-    return `${total} ${baseUnit}`;
+    const label = `${total} ${baseUnit}`;
+    return plain ? label : escapeHtml(label);
   }
 
   const isNegative = total < 0;
@@ -111,13 +112,14 @@ function formatStockBreakdown(item) {
   }
 
   const formatted = (isNegative ? '-' : '') + parts.join(', ');
-  return units.length > 0 && parts.length > 0 && formatted !== `${total} ${baseUnit}`
-    ? `${formatted} <span class="text-swiss-muted font-normal">(${total} ${baseUnit})</span>`
-    : formatted;
+  const base = `${total} ${baseUnit}`;
+  if (plain) return formatted === base ? formatted : `${formatted} (${base})`;
+  return formatted === base ? escapeHtml(formatted)
+    : `${escapeHtml(formatted)} <span class="text-swiss-muted font-normal">(${escapeHtml(base)})</span>`;
 }
 
 function formatStockPlain(item) {
-  return formatStockBreakdown(item).replace(/<[^>]+>/g, '');
+  return formatStockBreakdown(item, true);
 }
 
 // Urutan Prioritas Auto-Fill Harga Jual:
@@ -223,9 +225,14 @@ document.getElementById('login-form').addEventListener('submit', async (e) => {
 });
 
 async function logout() {
+  const draftKey = getSODraftKey();
+  soDraftOwner = null;
+  soDraft = emptySODraft();
   try {
     await db.auth.signOut();
   } finally {
+    removeSODraft(draftKey);
+    removeSODraft('atk_so_draft_v1');
     supplySso.clearSession(SUPABASE_URL);
     window.location.reload();
   }
@@ -257,37 +264,8 @@ function switchTab(tabName) {
 }
 
 // ==========================================
-// MUAT SEMUA DATA DARI SUPABASE
+// IDENTITAS PERUSAHAAN
 // ==========================================
-async function loadAllData() {
-  try {
-    const [setRes, catRes, partRes, itemRes, txRes, ppRes] = await Promise.all([
-      db.from('app_settings').select('*').eq('id', 1).single(),
-      companyRead('categories', '*').order('name'),
-      companyRead('partners', '*').order('name'),
-      companyRead('items', '*, categories(name), item_units(*)').order('name'),
-      companyRead('transactions', '*, partners(name, type)').order('transaction_date', { ascending: false }).order('created_at', { ascending: false }).limit(200),
-      companyRead('partner_prices', '*, partners(name, type), items(sku, name, base_unit, avg_cost, default_sell_price, item_units(*))').order('updated_at', { ascending: false })
-    ]);
-
-    if (setRes.data) state.settings = setRes.data;
-    state.categories = catRes.data || [];
-    state.partners = partRes.data || [];
-    state.items = itemRes.data || [];
-    state.transactions = txRes.data || [];
-    state.partnerPrices = ppRes.data || [];
-
-    applyWhiteLabel();
-    renderDashboard();
-    renderMasterData();
-    renderItemsTable();
-    renderTransactionsTable();
-    populateDropdowns();
-  } catch (err) {
-    showToast('Gagal memuat data: ' + err.message, 'error');
-  }
-}
-
 function applyWhiteLabel() {
   const s = state.settings;
   document.title = s.company_name || 'Sistem Inventaris ATK';
@@ -307,16 +285,16 @@ function populateDropdowns() {
   const filterCat = document.getElementById('filter-item-cat');
   const prevCat = filterCat.value;
   filterCat.innerHTML = '<option value="">Semua Kategori</option>' +
-    state.categories.map(c => `<option value="${c.id}">${escapeHtml(c.name)}</option>`).join('');
+    state.categories.map(c => `<option value="${escapeHtml(c.id)}">${escapeHtml(c.name)}</option>`).join('');
   filterCat.value = prevCat;
 
   document.getElementById('item-category').innerHTML = '<option value="">-- Tanpa Kategori --</option>' +
-    state.categories.map(c => `<option value="${c.id}">${escapeHtml(c.name)}</option>`).join('');
+    state.categories.map(c => `<option value="${escapeHtml(c.id)}">${escapeHtml(c.name)}</option>`).join('');
 
   const repItem = document.getElementById('report-item-select');
   const prevRep = repItem.value;
   repItem.innerHTML = '<option value="">-- Pilih Barang --</option>' +
-    state.items.map(i => `<option value="${i.id}">[${escapeHtml(i.sku)}] ${escapeHtml(i.name)}</option>`).join('');
+    state.items.map(i => `<option value="${escapeHtml(i.id)}">[${escapeHtml(i.sku)}] ${escapeHtml(i.name)}</option>`).join('');
   if (prevRep) repItem.value = prevRep;
 
   updatePartnerDropdown();
@@ -356,8 +334,8 @@ function renderDashboard() {
     recentBody.innerHTML = '<tr><td colspan="3" class="p-4 text-center text-swiss-muted font-mono">Belum ada transaksi.</td></tr>';
   } else {
     recentBody.innerHTML = state.transactions.slice(0, 8).map(t => `
-      <tr class="hover:bg-neutral-50 cursor-pointer" onclick="openTxDetail('${t.id}')">
-        <td class="p-3"><div class="font-mono font-semibold">${escapeHtml(t.reference_no)}</div><div class="text-[10px] text-swiss-muted font-mono">${t.transaction_date}</div></td>
+      <tr class="hover:bg-neutral-50 cursor-pointer" data-action="detail" data-tx-id="${escapeHtml(t.id)}">
+        <td class="p-3"><div class="font-mono font-semibold">${escapeHtml(t.reference_no)}</div><div class="text-[10px] text-swiss-muted font-mono">${escapeHtml(t.transaction_date)}</div></td>
         <td class="p-3">${renderTypeBadge(t.type)}</td>
         <td class="p-3">${escapeHtml(t.partners?.name || '-')}</td>
       </tr>
@@ -405,7 +383,7 @@ function updatePartnerDropdown() {
   });
 
   select.innerHTML = '<option value="">-- Pilih / Opsional --</option>' +
-    filtered.map(p => `<option value="${p.id}">${escapeHtml(p.name)} (${p.type})</option>`).join('');
+    filtered.map(p => `<option value="${escapeHtml(p.id)}">${escapeHtml(p.name)} (${escapeHtml(p.type)})</option>`).join('');
   if (filtered.some(p => p.id === prevVal)) select.value = prevVal;
 }
 
@@ -450,7 +428,7 @@ function addCartRow() {
   div.className = 'cart-row grid grid-cols-1 md:grid-cols-12 gap-2 p-3 border border-swiss-line bg-neutral-50 items-end';
 
   const itemOptions = '<option value="">-- Pilih Barang --</option>' +
-    state.items.map(i => `<option value="${i.id}">[${escapeHtml(i.sku)}] ${escapeHtml(i.name)} (Stok: ${i.current_stock} ${escapeHtml(i.base_unit)})</option>`).join('');
+    state.items.map(i => `<option value="${escapeHtml(i.id)}">[${escapeHtml(i.sku)}] ${escapeHtml(i.name)} (Stok: ${escapeHtml(i.current_stock)} ${escapeHtml(i.base_unit)})</option>`).join('');
 
   div.innerHTML = `
     <div class="md:col-span-4">
@@ -508,7 +486,7 @@ function onCartItemChange(rowId) {
   let opts = `<option value="1|${escapeHtml(item.base_unit)}">${escapeHtml(item.base_unit)} (x1)</option>`;
   (item.item_units || []).forEach(u => {
     const priceTag = canViewPrices() && Number(u.sell_price) > 0 ? ` — ${formatRupiah(u.sell_price)}` : '';
-    opts += `<option value="${u.conversion_factor}|${escapeHtml(u.unit_name)}">${escapeHtml(u.unit_name)} (x${u.conversion_factor}${priceTag})</option>`;
+    opts += `<option value="${escapeHtml(u.conversion_factor)}|${escapeHtml(u.unit_name)}">${escapeHtml(u.unit_name)} (x${escapeHtml(u.conversion_factor)}${priceTag})</option>`;
   });
   unitSelect.innerHTML = opts;
   recalcRow(rowId);
@@ -560,33 +538,18 @@ function compressImageToBase64(file, maxWidth = 1280, quality = 0.75) {
   });
 }
 
-async function uploadReceiptToDrive(file, dateStr, refNo) {
-  const url = (state.settings.gdrive_script_url || '').trim();
-  const secretKey = (state.settings.gdrive_secret_key || '').trim();
-  if (!url || !secretKey) {
-    throw new Error('URL Apps Script atau Secret Key belum diisi di menu 06 / Pengaturan.');
+function safeExternalUrl(url) {
+  if (typeof url !== 'string') return '';
+  try {
+    const parsed = new URL(url);
+    return ['https:', 'http:'].includes(parsed.protocol) ? parsed.href : '';
+  } catch {
+    return '';
   }
+}
 
-  const base64 = await compressImageToBase64(file);
-  const fileName = `${dateStr}_${refNo.replace(/[^a-zA-Z0-9-_]/g, '')}.jpg`;
-
-  const response = await fetch(url, {
-    method: 'POST',
-    headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-    body: JSON.stringify({
-      secretKey,
-      date: dateStr,
-      fileName,
-      mimeType: 'image/jpeg',
-      base64
-    })
-  });
-
-  const result = await response.json();
-  if (result.status !== 'ok') {
-    throw new Error(result.message || 'Gagal upload ke Google Drive.');
-  }
-  return result.url;
+function receiptLinks(raw) {
+  return parseReceiptUrls(raw).map(safeExternalUrl).filter(Boolean);
 }
 
 function parseReceiptUrls(raw) {
@@ -745,6 +708,48 @@ async function submitTransaction(txId) {
   }
 }
 
+function delegateActions(container, handlers) {
+  container.addEventListener('click', event => {
+    const target = event.target.closest('[data-action]');
+    if (!target || !container.contains(target) || target.disabled) return;
+    const action = target.dataset.action;
+    if (Object.hasOwn(handlers, action)) handlers[action](target.dataset, target);
+  });
+}
+
+delegateActions(document.getElementById('categories-list'), {
+  deleteCategory: ({ id }) => deleteCategory(id)
+});
+delegateActions(document.getElementById('partners-list'), {
+  deletePartner: ({ id }) => deletePartner(id)
+});
+delegateActions(document.getElementById('price-analysis-body'), {
+  openPriceDetail: ({ id }) => openPriceDetail(id)
+});
+delegateActions(document.getElementById('partner-prices-body'), {
+  deletePartnerPrice: ({ id }) => deletePartnerPrice(id)
+});
+delegateActions(document.getElementById('admin-users-list'), {
+  saveUserPermissions: ({ id }) => saveUserPermissions(id)
+});
+delegateActions(document.getElementById('recap-supplier-body'), {
+  openRecapDetail: ({ id }) => openRecapDetail('IN', id)
+});
+delegateActions(document.getElementById('recap-division-body'), {
+  openRecapDetail: ({ id }) => openRecapDetail('OUT', id)
+});
+
+delegateActions(document.getElementById('dash-recent-tx-body'), {
+  detail: ({ txId }) => openTxDetail(txId)
+});
+
+delegateActions(document.getElementById('tx-history-body'), {
+  detail: ({ txId }) => openTxDetail(txId),
+  edit: ({ txId }) => startEditTransaction(txId),
+  copy: ({ txId }, button) => appendInTxToOutCart(txId, button),
+  delete: ({ txId, ref }) => deleteTransaction(txId, ref)
+});
+
 function renderTransactionsTable() {
   const typeFilter = document.getElementById('filter-tx-type').value;
   const monthFilter = document.getElementById('filter-tx-month').value;
@@ -761,24 +766,29 @@ function renderTransactionsTable() {
     return;
   }
 
+  const canEdit = canEditTransaction();
+  const canDelete = canDeleteTransaction();
   tbody.innerHTML = filtered.map(t => {
-    const urls = parseReceiptUrls(t.receipt_url);
+    const id = escapeHtml(t.id);
+    const urls = receiptLinks(t.receipt_url);
     const receiptHtml = urls.length === 0
       ? '<span class="text-swiss-muted">-</span>'
       : urls.length === 1
-        ? `<a href="${escapeHtml(urls[0])}" target="_blank" class="font-mono text-[11px] underline text-swiss-red">Lihat Nota ↗</a>`
-        : `<div class="flex flex-wrap gap-x-2 gap-y-1">${urls.map((u, idx) => `<a href="${escapeHtml(u)}" target="_blank" class="font-mono text-[11px] underline text-swiss-red">Nota ${idx + 1} ↗</a>`).join('')}</div>`;
+        ? `<a href="${escapeHtml(urls[0])}" target="_blank" rel="noopener noreferrer" class="font-mono text-[11px] underline text-swiss-red">Lihat Nota ↗</a>`
+        : `<div class="flex flex-wrap gap-x-2 gap-y-1">${urls.map((u, idx) => `<a href="${escapeHtml(u)}" target="_blank" rel="noopener noreferrer" class="font-mono text-[11px] underline text-swiss-red">Nota ${idx + 1} ↗</a>`).join('')}</div>`;
 
     return `
       <tr class="hover:bg-neutral-50">
-        <td class="p-3 font-mono">${t.transaction_date}</td>
+        <td class="p-3 font-mono">${escapeHtml(t.transaction_date)}</td>
         <td class="p-3 font-mono font-semibold">${escapeHtml(t.reference_no)}</td>
         <td class="p-3">${renderTypeBadge(t.type)}</td>
         <td class="p-3">${escapeHtml(t.partners?.name || '-')}</td>
         <td class="p-3">${receiptHtml}</td>
         <td class="p-3 text-right space-x-2">
-          <button onclick="openTxDetail('${t.id}')" class="font-mono text-[11px] underline">Detail / Cetak</button>
-          <button onclick="deleteTransaction('${t.id}', '${escapeHtml(t.reference_no)}')" class="font-mono text-[11px] text-swiss-red underline">Hapus</button>
+          ${t.type === 'IN' ? `<button type="button" data-action="copy" data-tx-id="${id}" title="Salin barang dari nota masuk ini ke draft Stok Keluar" class="btn-copy-out font-mono text-[11px] font-semibold underline text-teal-700 disabled:opacity-50">+ Keluar</button>` : ''}
+          ${canEdit ? `<button type="button" data-action="edit" data-tx-id="${id}" class="btn-edit-tx font-mono text-[11px] font-semibold underline text-amber-600">Edit</button>` : ''}
+          <button type="button" data-action="detail" data-tx-id="${id}" class="font-mono text-[11px] underline">Detail / Cetak</button>
+          ${canDelete ? `<button type="button" data-action="delete" data-tx-id="${id}" data-ref="${escapeHtml(t.reference_no)}" class="font-mono text-[11px] text-swiss-red underline">Hapus</button>` : ''}
         </td>
       </tr>
     `;
@@ -800,7 +810,7 @@ async function openTxDetail(txId) {
 
   document.getElementById('detail-tx-ref').textContent = `${tx.reference_no} — ${tx.transaction_date}`;
   const grandTotal = (details || []).reduce((s, d) => s + Number(d.subtotal || 0), 0);
-  const receiptUrls = parseReceiptUrls(tx.receipt_url);
+  const receiptUrls = receiptLinks(tx.receipt_url);
 
   document.getElementById('detail-tx-content').innerHTML = `
     <div class="grid grid-cols-2 gap-2 border-b border-swiss-line pb-3">
@@ -810,7 +820,7 @@ async function openTxDetail(txId) {
       ${receiptUrls.length > 0 ? `
         <div class="col-span-2 no-print flex flex-wrap gap-2 pt-1">
           ${receiptUrls.map((u, idx) => `
-            <a href="${escapeHtml(u)}" target="_blank" class="border border-swiss-red text-swiss-red px-2.5 py-1 text-[11px] font-mono hover:bg-swiss-red hover:text-white transition-colors">
+            <a href="${escapeHtml(u)}" target="_blank" rel="noopener noreferrer" class="border border-swiss-red text-swiss-red px-2.5 py-1 text-[11px] font-mono hover:bg-swiss-red hover:text-white transition-colors">
               ${receiptUrls.length > 1 ? `Buka Foto Nota ${idx + 1} ↗` : 'Buka Foto Nota di Google Drive ↗'}
             </a>
           `).join('')}
@@ -866,57 +876,6 @@ async function deleteTransaction(txId, refNo) {
 // ==========================================
 // 3. MASTER BARANG, KONVERSI & KALKULATOR MARGIN
 // ==========================================
-function renderItemsTable() {
-  const q = (document.getElementById('search-item').value || '').toLowerCase();
-  const catId = document.getElementById('filter-item-cat').value;
-
-  const filtered = state.items.filter(i => {
-    const matchText = i.name.toLowerCase().includes(q) || i.sku.toLowerCase().includes(q);
-    const matchCat = !catId || i.category_id === catId;
-    return matchText && matchCat;
-  });
-
-  const tbody = document.getElementById('items-table-body');
-  if (filtered.length === 0) {
-    tbody.innerHTML = '<tr><td colspan="7" class="p-6 text-center text-swiss-muted font-mono">Belum ada data barang.</td></tr>';
-    return;
-  }
-
-  tbody.innerHTML = filtered.map(i => {
-    const isLow = Number(i.current_stock) <= Number(i.min_stock);
-    const unitsText = (i.item_units || []).map(u => {
-      const pTag = canViewPrices() && Number(u.sell_price) > 0 ? ` (${formatRupiah(u.sell_price)})` : '';
-      return `1 ${escapeHtml(u.unit_name)} = ${u.conversion_factor} ${escapeHtml(i.base_unit)}${pTag}`;
-    }).join('<br>') || '-';
-    const cost = Number(i.avg_cost) || 0;
-    const sell = Number(i.default_sell_price) || 0;
-    const isLoss = sell > 0 && cost > 0 && sell < cost;
-    const marginPct = sell > 0 && cost > 0 ? (((sell - cost) / sell) * 100).toFixed(1) : null;
-
-    return `
-      <tr class="hover:bg-neutral-50">
-        <td class="p-3 font-mono font-semibold">${escapeHtml(i.sku)}</td>
-        <td class="p-3"><div class="font-semibold">${escapeHtml(i.name)}</div><div class="text-[10px] text-swiss-muted font-mono">${escapeHtml(i.location || '')}</div></td>
-        <td class="p-3">${escapeHtml(i.categories?.name || '-')}</td>
-        <td class="p-3 font-mono font-bold ${isLow ? 'text-swiss-red' : ''}">${formatStockBreakdown(i)}</td>
-        <td class="p-3 font-mono text-[11px] text-swiss-muted">${unitsText}</td>
-        <td class="price-sensitive p-3 font-mono text-[11px]">
-          <div class="text-swiss-muted">HPP: ${formatRupiah(cost)}</div>
-          <div class="font-bold ${isLoss ? 'text-swiss-red' : ''}">
-            Jual: ${sell > 0 ? formatRupiah(sell) : '-'}
-            ${marginPct !== null ? `<span class="text-[10px] font-normal">(${marginPct}%)</span>` : ''}
-          </div>
-          ${isLoss ? '<div class="text-[10px] text-swiss-red font-bold">⚠ JUAL &lt; HPP</div>' : ''}
-        </td>
-        <td class="p-3 text-right space-x-2">
-          <button onclick="openItemModal('${i.id}')" class="font-mono text-[11px] underline">Edit</button>
-          <button onclick="deleteItem('${i.id}', '${escapeHtml(i.name)}')" class="font-mono text-[11px] text-swiss-red underline">Hapus</button>
-        </td>
-      </tr>
-    `;
-  }).join('');
-}
-
 function updatePriceWarning(cost, sell) {
   const warn = document.getElementById('item-price-warning');
   if (!warn) return;
@@ -987,7 +946,7 @@ function addUnitRow(unitName = '', factor = '', sellPrice = '') {
   const priceVal = Number(sellPrice) > 0 ? Number(sellPrice) : '';
   div.innerHTML = `
     <input type="text" placeholder="BOX/PAK" value="${escapeHtml(unitName)}" class="unit-name swiss-input text-xs font-mono uppercase col-span-4" required />
-    <input type="number" min="2" step="any" placeholder="Isi (5/12)" value="${factor}" class="unit-factor swiss-input text-xs font-mono col-span-3" required />
+    <input type="number" min="2" step="any" placeholder="Isi (5/12)" value="${escapeHtml(factor)}" class="unit-factor swiss-input text-xs font-mono col-span-3" required />
     <input type="number" min="0" step="any" placeholder="Harga Jual (Ops)" value="${priceVal}" class="unit-sell-price swiss-input text-xs font-mono col-span-4" title="Kosongkan jika ikut harga eceran x isi" />
     <button type="button" onclick="this.parentElement.remove()" class="border border-swiss-ink py-2 text-xs font-mono col-span-1 text-center hover:bg-swiss-red hover:text-white">✕</button>
   `;
@@ -1017,7 +976,8 @@ document.getElementById('form-item').addEventListener('submit', async (e) => {
     if (id) {
       const { error } = await db.from('items').update(payload).eq('id', id);
       if (error) throw error;
-      await db.from('item_units').delete().eq('item_id', id);
+      const { error: deleteError } = await db.from('item_units').delete().eq('item_id', id);
+      if (deleteError) throw new Error('Satuan lama gagal dihapus. Satuan baru belum ditambahkan. ' + deleteError.message);
     } else {
       const { data, error } = await db.from('items').insert([payload]).select().single();
       if (error) throw error;
@@ -1034,7 +994,10 @@ document.getElementById('form-item').addEventListener('submit', async (e) => {
 
     if (unitsPayload.length > 0) {
       const { error: uErr } = await db.from('item_units').insert(unitsPayload);
-      if (uErr) throw uErr;
+      if (uErr) {
+        if (!id) document.getElementById('item-id').value = savedId;
+        throw new Error('Barang sudah tersimpan, tetapi satuan baru gagal disimpan. Periksa satuan dan simpan ulang. ' + uErr.message);
+      }
     }
 
     closeItemModal();
@@ -1092,17 +1055,17 @@ async function loadStockCard() {
 
 function renderReceiptGallery() {
   const gallery = document.getElementById('receipt-gallery');
-  const withReceipts = state.transactions.filter(t => parseReceiptUrls(t.receipt_url).length > 0);
+  const withReceipts = state.transactions.map(t => ({ t, urls: receiptLinks(t.receipt_url) }))
+    .filter(entry => entry.urls.length > 0);
   if (withReceipts.length === 0) {
     gallery.innerHTML = '<p class="text-xs font-mono text-swiss-muted col-span-full">Belum ada foto nota yang diunggah.</p>';
     return;
   }
 
-  gallery.innerHTML = withReceipts.map(t => {
-    const urls = parseReceiptUrls(t.receipt_url);
+  gallery.innerHTML = withReceipts.map(({ t, urls }) => {
     const buttonsHtml = urls.length === 1
-      ? `<a href="${escapeHtml(urls[0])}" target="_blank" class="block text-center bg-swiss-ink text-white py-2 text-xs font-mono uppercase hover:bg-swiss-red transition-colors">Buka Foto Nota ↗</a>`
-      : `<div class="grid grid-cols-2 gap-1.5">${urls.map((u, idx) => `<a href="${escapeHtml(u)}" target="_blank" class="block text-center bg-swiss-ink text-white py-1.5 text-[11px] font-mono uppercase hover:bg-swiss-red transition-colors">Foto ${idx + 1} ↗</a>`).join('')}</div>`;
+      ? `<a href="${escapeHtml(urls[0])}" target="_blank" rel="noopener noreferrer" class="block text-center bg-swiss-ink text-white py-2 text-xs font-mono uppercase hover:bg-swiss-red transition-colors">Buka Foto Nota ↗</a>`
+      : `<div class="grid grid-cols-2 gap-1.5">${urls.map((u, idx) => `<a href="${escapeHtml(u)}" target="_blank" rel="noopener noreferrer" class="block text-center bg-swiss-ink text-white py-1.5 text-[11px] font-mono uppercase hover:bg-swiss-red transition-colors">Foto ${idx + 1} ↗</a>`).join('')}</div>`;
 
     return `
       <div class="border border-swiss-ink p-4 bg-neutral-50 flex flex-col justify-between gap-3">
@@ -1111,7 +1074,7 @@ function renderReceiptGallery() {
             <span class="font-mono text-xs font-bold">${escapeHtml(t.reference_no)}</span>
             ${renderTypeBadge(t.type)}
           </div>
-          <p class="font-mono text-[11px] text-swiss-muted">${t.transaction_date}${urls.length > 1 ? ` • ${urls.length} foto` : ''}</p>
+          <p class="font-mono text-[11px] text-swiss-muted">${escapeHtml(t.transaction_date)}${urls.length > 1 ? ` • ${urls.length} foto` : ''}</p>
           <p class="text-xs font-semibold mt-1">${escapeHtml(t.partners?.name || 'Tanpa Partner')}</p>
         </div>
         ${buttonsHtml}
@@ -1120,13 +1083,23 @@ function renderReceiptGallery() {
   }).join('');
 }
 
+function sanitizeCsvCell(val) {
+  const text = String(val ?? '');
+  if (/^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$/.test(text)) return text;
+  return /^(?:[\t\r\n]|\s*[=+@-])/.test(text) ? "'" + text : text;
+}
+
 function downloadCSV(filename, rows) {
-  const csvContent = '\uFEFF' + rows.map(r => r.map(v => `"${String(v ?? '').replace(/"/g, '""')}"`).join(',')).join('\n');
+  const csvContent = '\uFEFF' + rows.map(row =>
+    row.map(val => `"${sanitizeCsvCell(val).replace(/"/g, '""')}"`).join(',')
+  ).join('\n');
   const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
   const link = document.createElement('a');
-  link.href = URL.createObjectURL(blob);
+  const url = URL.createObjectURL(blob);
+  link.href = url;
   link.download = filename;
   link.click();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
 function exportStockSummaryCSV() {
@@ -1163,7 +1136,7 @@ function renderMasterData() {
     : state.categories.map(c => `
       <li class="py-2.5 flex items-center justify-between">
         <span><strong class="font-mono">${escapeHtml(c.code_prefix || '-')}</strong> — ${escapeHtml(c.name)}</span>
-        <button onclick="deleteCategory('${c.id}')" class="font-mono text-[11px] text-swiss-red underline">Hapus</button>
+        <button data-action="deleteCategory" data-id="${escapeHtml(c.id)}" class="font-mono text-[11px] text-swiss-red underline">Hapus</button>
       </li>
     `).join('');
 
@@ -1172,11 +1145,11 @@ function renderMasterData() {
     : state.partners.map(p => `
       <li class="py-2.5 flex items-center justify-between">
         <div>
-          <span class="px-1.5 py-0.5 border border-swiss-ink font-mono text-[10px] mr-1">${p.type}</span>
+          <span class="px-1.5 py-0.5 border border-swiss-ink font-mono text-[10px] mr-1">${escapeHtml(p.type)}</span>
           <strong>${escapeHtml(p.name)}</strong>
           ${p.phone ? `<span class="text-swiss-muted font-mono text-[11px] ml-1">(${escapeHtml(p.phone)})</span>` : ''}
         </div>
-        <button onclick="deletePartner('${p.id}')" class="font-mono text-[11px] text-swiss-red underline">Hapus</button>
+        <button data-action="deletePartner" data-id="${escapeHtml(p.id)}" class="font-mono text-[11px] text-swiss-red underline">Hapus</button>
       </li>
     `).join('');
 }
@@ -1606,7 +1579,7 @@ function processAndRenderRecap() {
     supBody.innerHTML = '<tr><td colspan="3" class="p-5 text-center font-mono text-swiss-muted">Belum ada transaksi masuk di periode ini.</td></tr>';
   } else {
     supBody.innerHTML = recapState.suppliers.map(s => `
-      <tr onclick="openRecapDetail('IN', '${s.key}')" class="hover:bg-neutral-100 cursor-pointer">
+      <tr data-action="openRecapDetail" data-id="${escapeHtml(s.key)}" class="hover:bg-neutral-100 cursor-pointer">
         <td class="p-3 font-semibold">${escapeHtml(s.name)}</td>
         <td class="p-3 text-center font-mono">${s.txIds.size}</td>
         <td class="p-3 text-right font-mono font-bold">${formatRupiah(s.totalValue)}</td>
@@ -1619,7 +1592,7 @@ function processAndRenderRecap() {
     divBody.innerHTML = '<tr><td colspan="3" class="p-5 text-center font-mono text-swiss-muted">Belum ada transaksi keluar di periode ini.</td></tr>';
   } else {
     divBody.innerHTML = recapState.divisions.map(d => `
-      <tr onclick="openRecapDetail('OUT', '${d.key}')" class="hover:bg-neutral-100 cursor-pointer">
+      <tr data-action="openRecapDetail" data-id="${escapeHtml(d.key)}" class="hover:bg-neutral-100 cursor-pointer">
         <td class="p-3 font-semibold">${escapeHtml(d.name)}</td>
         <td class="p-3 text-center font-mono">${d.txIds.size}</td>
         <td class="p-3 text-right font-mono font-bold text-swiss-red">${formatRupiah(d.totalValue)}</td>
@@ -1827,7 +1800,7 @@ function renderPriceAnalysisTable() {
   }
 
   tbody.innerHTML = filtered.map(x => `
-    <tr onclick="openPriceDetail('${x.itemId}')" class="hover:bg-neutral-50 cursor-pointer">
+    <tr data-action="openPriceDetail" data-id="${escapeHtml(x.itemId)}" class="hover:bg-neutral-50 cursor-pointer">
       <td class="p-3">
         <div class="font-semibold">${escapeHtml(x.name)}</div>
         <div class="font-mono text-[10px] text-swiss-muted">${escapeHtml(x.sku)} • per ${escapeHtml(x.base_unit)}</div>
@@ -1968,14 +1941,14 @@ function populatePricingDropdowns() {
   const prevFilter = filterPpPartner.value;
 
   ppPartner.innerHTML = '<option value="">-- Pilih Customer / Divisi --</option>' +
-    outPartners.map(p => `<option value="${p.id}">${escapeHtml(p.name)} (${p.type})</option>`).join('');
+    outPartners.map(p => `<option value="${escapeHtml(p.id)}">${escapeHtml(p.name)} (${escapeHtml(p.type)})</option>`).join('');
 
   filterPpPartner.innerHTML = '<option value="">Semua Customer / Partner</option>' +
-    outPartners.map(p => `<option value="${p.id}">${escapeHtml(p.name)} (${p.type})</option>`).join('');
+    outPartners.map(p => `<option value="${escapeHtml(p.id)}">${escapeHtml(p.name)} (${escapeHtml(p.type)})</option>`).join('');
   filterPpPartner.value = prevFilter;
 
   ppItem.innerHTML = '<option value="">-- Pilih Barang --</option>' +
-    state.items.map(i => `<option value="${i.id}">[${escapeHtml(i.sku)}] ${escapeHtml(i.name)} (${escapeHtml(i.base_unit)})</option>`).join('');
+    state.items.map(i => `<option value="${escapeHtml(i.id)}">[${escapeHtml(i.sku)}] ${escapeHtml(i.name)} (${escapeHtml(i.base_unit)})</option>`).join('');
 }
 
 function loadPricingAndProfit() {
@@ -2084,7 +2057,7 @@ function renderPartnerPricesTable() {
           ${margin !== null ? `${margin}%` : '-'}
         </td>
         <td class="p-2.5 text-right">
-          <button onclick="deletePartnerPrice('${pp.id}')" class="font-mono text-[11px] text-swiss-red underline">Hapus</button>
+          <button data-action="deletePartnerPrice" data-id="${escapeHtml(pp.id)}" class="font-mono text-[11px] text-swiss-red underline">Hapus</button>
         </td>
       </tr>
     `;
@@ -2245,36 +2218,55 @@ function exportProfitCSV() {
 // ==========================================
 // 11. BLIND STOCK OPNAME & DRAFT REKONSILIASI
 // ==========================================
-const SO_STORAGE_KEY = 'atk_so_draft_v1';
+function getSODraftKey() {
+  const companyId = getActiveCompanyId();
+  const userId = state.user?.id;
+  return companyId && userId ? `atk_so_draft_v2:${companyId}:${userId}` : null;
+}
 
-let soDraft = {
-  mode: 'BLIND', // 'BLIND' | 'RECONCILE'
-  date: '',
-  notes: '',
-  counts: {} // { [itemId]: { qty: string|number, note: string } }
-};
+function emptySODraft() {
+  return { mode: 'BLIND', date: getLocalDateString(), notes: '', counts: {} };
+}
+
+let soDraft = emptySODraft();
+let soDraftOwner = null;
 
 function loadSODraftFromStorage() {
+  soDraftOwner = getSODraftKey();
+  soDraft = emptySODraft();
+  if (!soDraftOwner) return;
   try {
-    const raw = localStorage.getItem(SO_STORAGE_KEY);
-    if (raw) {
-      const parsed = JSON.parse(raw);
-      soDraft = {
-        mode: parsed.mode === 'RECONCILE' ? 'RECONCILE' : 'BLIND',
-        date: parsed.date || getLocalDateString(),
-        notes: parsed.notes || '',
-        counts: parsed.counts || {}
-      };
-    } else {
-      soDraft.date = getLocalDateString();
-    }
-  } catch (_) {
-    soDraft.date = getLocalDateString();
+    const parsed = JSON.parse(localStorage.getItem(soDraftOwner));
+    if (!parsed) return;
+    soDraft = {
+      mode: parsed.mode === 'RECONCILE' ? 'RECONCILE' : 'BLIND',
+      date: parsed.date || getLocalDateString(),
+      notes: parsed.notes || '',
+      counts: parsed.counts || {}
+    };
+  } catch {
+    showToast('Draft Stock Opname tidak dapat dibaca.', 'error');
   }
 }
 
 function persistSODraft() {
-  localStorage.setItem(SO_STORAGE_KEY, JSON.stringify(soDraft));
+  const key = getSODraftKey();
+  if (!key || key !== soDraftOwner) return;
+  try {
+    localStorage.setItem(key, JSON.stringify(soDraft));
+  } catch {
+    showToast('Draft Stock Opname gagal disimpan di perangkat ini.', 'error');
+  }
+}
+
+function removeSODraft(key) {
+  if (!key) return false;
+  try {
+    localStorage.removeItem(key);
+    return true;
+  } catch {
+    showToast('Draft Stock Opname gagal dihapus dari perangkat ini.', 'error');
+  }
 }
 
 function saveSODraftMeta() {
@@ -2290,7 +2282,7 @@ function loadStockOpname() {
   if (catSelect) {
     const prev = catSelect.value;
     catSelect.innerHTML = '<option value="">Semua Kategori</option>' +
-      state.categories.map(c => `<option value="${c.id}">${escapeHtml(c.name)}</option>`).join('');
+      state.categories.map(c => `<option value="${escapeHtml(c.id)}">${escapeHtml(c.name)}</option>`).join('');
     catSelect.value = prev;
   }
 
@@ -2455,15 +2447,15 @@ function renderSOTable() {
           <td class="p-3 font-mono text-[11px] text-swiss-muted">${escapeHtml(item.location || '-')}</td>
           <td class="p-3 font-mono font-semibold">${escapeHtml(item.base_unit)}</td>
           <td class="p-2.5">
-            <input type="number" step="any" min="0" value="${hasCount ? entry.qty : ''}"
+            <input type="number" step="any" min="0" value="${hasCount ? escapeHtml(entry.qty) : ''}"
               placeholder="Kosong..."
-              oninput="onSOInputChange('${item.id}', 'qty', this.value)"
+              data-item-id="${escapeHtml(item.id)}" oninput="onSOInputChange(this.dataset.itemId, 'qty', this.value)"
               class="swiss-input py-1.5 text-xs font-mono font-bold" />
           </td>
           <td class="p-2.5">
             <input type="text" value="${escapeHtml(entry.note || '')}"
               placeholder="Opsional (rusak/selip)"
-              oninput="onSOInputChange('${item.id}', 'note', this.value)"
+              data-item-id="${escapeHtml(item.id)}" oninput="onSOInputChange(this.dataset.itemId, 'note', this.value)"
               class="swiss-input py-1.5 text-xs" />
           </td>
         </tr>
@@ -2481,9 +2473,9 @@ function renderSOTable() {
         </td>
         <td class="p-3 text-right font-mono">${sysStock} ${escapeHtml(item.base_unit)}</td>
         <td class="p-2.5">
-          <input type="number" step="any" min="0" value="${hasCount ? entry.qty : ''}"
+          <input type="number" step="any" min="0" value="${hasCount ? escapeHtml(entry.qty) : ''}"
             placeholder="Belum dihitung"
-            onchange="onSOInputChange('${item.id}', 'qty', this.value, true)"
+            data-item-id="${escapeHtml(item.id)}" onchange="onSOInputChange(this.dataset.itemId, 'qty', this.value, true)"
             class="swiss-input py-1.5 text-xs font-mono font-bold" />
         </td>
         <td class="p-3 text-right font-mono ${diffClass}">${diffLabel} ${diff !== null ? escapeHtml(item.base_unit) : ''}</td>
@@ -2493,7 +2485,7 @@ function renderSOTable() {
         <td class="p-2.5">
           <input type="text" value="${escapeHtml(entry.note || '')}"
             placeholder="Catatan recount..."
-            oninput="onSOInputChange('${item.id}', 'note', this.value)"
+            data-item-id="${escapeHtml(item.id)}" oninput="onSOInputChange(this.dataset.itemId, 'note', this.value)"
             class="swiss-input py-1.5 text-xs" />
         </td>
       </tr>
@@ -2518,13 +2510,7 @@ function onSOInputChange(itemId, field, value, reRender = false) {
 
 function clearSODraft() {
   if (!confirm('Hapus seluruh isi Draft Stock Opname lokal? Data stok di sistem tidak akan terpengaruh.')) return;
-  localStorage.removeItem(SO_STORAGE_KEY);
-  soDraft = {
-    mode: 'BLIND',
-    date: getLocalDateString(),
-    notes: '',
-    counts: {}
-  };
+  if (!removeSODraft(getSODraftKey())) return;
   document.getElementById('so-excel-upload').value = '';
   loadStockOpname();
   showToast('Draft Stock Opname berhasil dihapus.');
@@ -2621,6 +2607,10 @@ function exportSOReconcileCSV() {
 async function finalizeStockOpname() {
   const companyId = requireCompanyId();
   if (!companyId) return;
+  const draftKey = getSODraftKey();
+  if (!draftKey || draftKey !== soDraftOwner) {
+    return showToast('Buka ulang Stock Opname untuk memuat draft pengguna aktif.', 'error');
+  }
   const adjustments = [];
   state.items.forEach(item => {
     const entry = soDraft.counts[item.id];
@@ -2669,8 +2659,9 @@ async function finalizeStockOpname() {
     });
     if (error) throw error;
 
-    localStorage.removeItem(SO_STORAGE_KEY);
-    soDraft = { mode: 'BLIND', date: getLocalDateString(), notes: '', counts: {} };
+    removeSODraft(draftKey);
+    if (draftKey !== getSODraftKey()) return;
+    soDraft = emptySODraft();
 
     showToast(`Stock Opname ${refNo} disahkan! (${adjustments.length} barang disesuaikan)`);
     await loadAllData();
@@ -3191,7 +3182,7 @@ async function loadUserManagement() {
     const tabs = Array.isArray(u.allowed_tabs) ? u.allowed_tabs : [];
 
     return `
-      <div class="border border-swiss-line rounded-lg p-4 space-y-3 ${!u.is_active ? 'bg-red-50/40' : 'bg-neutral-50/50'}" data-user-card="${u.id}">
+      <div class="border border-swiss-line rounded-lg p-4 space-y-3 ${!u.is_active ? 'bg-red-50/40' : 'bg-neutral-50/50'}" data-user-card="${escapeHtml(u.id)}">
         <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
           <div>
             <div class="flex items-center gap-2 flex-wrap">
@@ -3206,7 +3197,7 @@ async function loadUserManagement() {
           </div>
           ${isMe ? '<span class="font-mono text-[10px] text-swiss-muted">Akun Anda (Akses Penuh)</span>' : `
             <div class="flex items-center gap-2">
-              <button type="button" onclick="saveUserPermissions('${u.id}')" class="bg-swiss-ink text-white px-3 py-1.5 text-xs font-mono font-semibold hover:bg-swiss-red">
+              <button type="button" data-action="saveUserPermissions" data-id="${escapeHtml(u.id)}" class="bg-swiss-ink text-white px-3 py-1.5 text-xs font-mono font-semibold hover:bg-swiss-red">
                 Simpan Izin
               </button>
             </div>
@@ -3247,7 +3238,7 @@ async function loadUserManagement() {
 }
 
 async function saveUserPermissions(userId) {
-  const card = document.querySelector(`[data-user-card="${userId}"]`);
+  const card = document.querySelector(`[data-user-card="${CSS.escape(userId)}"]`);
   if (!card) return;
 
   const isActive = card.querySelector('.u-active')?.checked || false;
@@ -3362,10 +3353,13 @@ if (typeof buildCommandList === 'function') {
     const menu = getFloatingMenu();
     const rect = input.getBoundingClientRect();
     const spaceBelow = window.innerHeight - rect.bottom;
-    const menuWidth = Math.max(rect.width, 320);
-
-    menu.style.width = `${Math.min(menuWidth, window.innerWidth - 24)}px`;
-    menu.style.left = `${Math.min(rect.left, window.innerWidth - menuWidth - 12)}px`;
+    const viewport = document.documentElement.clientWidth || window.innerWidth;
+    const gutter = Math.min(12, viewport / 2);
+    const width = Math.min(Math.max(rect.width, 320), viewport - 2 * gutter);
+    const left = Math.max(gutter, Math.min(rect.left, viewport - width - gutter));
+    menu.style.boxSizing = 'border-box';
+    menu.style.width = `${width}px`;
+    menu.style.left = `${left}px`;
 
     if (spaceBelow < 220 && rect.top > 240) {
       menu.style.top = 'auto';
@@ -3525,19 +3519,41 @@ if (typeof buildCommandList === 'function') {
     });
   }
 
-  function scanAndEnhance() {
-    document.querySelectorAll('select').forEach(sel => {
-      if (isItemSelect(sel)) enhanceSelect(sel);
-    });
+  const main = document.querySelector('#app-screen main');
+  if (!main) return;
+  function enhanceIfNeeded(sel) {
+    if (isItemSelect(sel)) enhanceSelect(sel);
   }
 
-  // Pantau otomatis saat baris baru ditambahkan (+ Tambah Baris Barang) atau data selesai dimuat
-  let _ssScanTimer = null;
-const observer = new MutationObserver(() => {
-  clearTimeout(_ssScanTimer);
-  _ssScanTimer = setTimeout(scanAndEnhance, 180);
-});
-  observer.observe(document.body, { childList: true, subtree: true });
+  // Modal barang di luar main. Form direset setiap kali modal dibuka.
+  document.getElementById('form-item').addEventListener('reset', () => {
+    enhanceIfNeeded(document.getElementById('item-category'));
+  });
+  main.querySelectorAll('select').forEach(enhanceIfNeeded);
+  const observer = new MutationObserver(records => {
+    const candidates = new Set();
+    for (const { target, addedNodes } of records) {
+      if (target.tagName === 'SELECT') {
+        candidates.add(target);
+        continue;
+      }
+      for (const node of addedNodes) {
+        if (node.nodeType !== 1) continue;
+        if (node.tagName === 'SELECT') candidates.add(node);
+        else if (node.childElementCount) node.querySelectorAll('select').forEach(sel => candidates.add(sel));
+      }
+    }
+    for (const sel of candidates) {
+      if (!main.contains(sel)) continue;
+      if (sel.dataset.searchableInit === '1') {
+        const input = sel.parentElement.querySelector('.ss-input');
+        if (input && input !== activeInput) syncInputFromSelect(sel, input);
+      } else {
+        enhanceIfNeeded(sel);
+      }
+    }
+  });
+  observer.observe(main, { childList: true, subtree: true });
 
   window.addEventListener('resize', () => {
     if (activeInput) positionMenu(activeInput);
@@ -3548,7 +3564,6 @@ const observer = new MutationObserver(() => {
     }
   }, true);
 
-  setTimeout(scanAndEnhance, 300);
 })();
 // ==========================================
 // 16. PELACAKAN PIUTANG & CICILAN CUSTOMER
@@ -3782,6 +3797,13 @@ function ensureARPanelDOM() {
     </div>
   `;
 
+  delegateActions(sec.querySelector('#ar-customer-chips'), {
+    customer: ({ customer }) => selectARCustomer(customer)
+  });
+  delegateActions(sec.querySelector('#ar-table-body'), {
+    payment: ({ txId }) => openARModal(txId)
+  });
+
   // Sisipkan tepat setelah judul halaman di tab-recap
   const firstChild = recapTab.firstElementChild;
   if (firstChild && firstChild.nextSibling) {
@@ -3818,7 +3840,7 @@ function renderARPanel() {
   // Rekap chip instansi yang masih punya piutang
   const chipsEl = document.getElementById('ar-customer-chips');
   if (chipsEl) {
-    const byCust = {};
+    const byCust = Object.create(null);
     arCache.filter(x => x._remaining > 0).forEach(x => {
       byCust[x._customer] = (byCust[x._customer] || 0) + x._remaining;
     });
@@ -3826,7 +3848,7 @@ function renderARPanel() {
     chipsEl.innerHTML = entries.length === 0
       ? '<span class="font-mono text-[11px] text-swiss-muted">Tidak ada piutang terbuka di halaman ini.</span>'
       : entries.map(([name, amt]) => `
-          <button type="button" onclick="selectARCustomer('${escapeHtml(name).replace(/'/g, "\\'")}')"
+          <button type="button" data-action="customer" data-customer="${escapeHtml(name)}"
             class="border border-swiss-line px-2.5 py-1 rounded text-[11px] font-mono hover:border-swiss-red ${currentCust === name ? 'bg-swiss-ink text-white' : 'bg-neutral-50'}">
             ${escapeHtml(name)}: <strong>${arFmtRp(amt)}</strong>
           </button>
@@ -3859,7 +3881,7 @@ function renderARPanel() {
         : '<span class="px-2 py-0.5 bg-swiss-red text-white font-mono text-[10px] uppercase">PIUTANG</span>';
 
     const dueInfo = tx.due_date
-      ? `<div class="font-mono text-[10px] ${isOverdue ? 'text-swiss-red font-bold' : 'text-swiss-muted'}">Tempo: ${tx.due_date}${isOverdue ? ' (LEWAT)' : ''}</div>`
+      ? `<div class="font-mono text-[10px] ${isOverdue ? 'text-swiss-red font-bold' : 'text-swiss-muted'}">Tempo: ${escapeHtml(tx.due_date)}${isOverdue ? ' (LEWAT)' : ''}</div>`
       : '';
 
     return `
@@ -3877,7 +3899,7 @@ function renderARPanel() {
         <td class="p-2.5 text-right font-mono font-bold ${tx._remaining > 0 ? 'text-swiss-red' : ''}">${arFmtRp(tx._remaining)}</td>
         <td class="p-2.5 text-center">${badge}</td>
         <td class="p-2.5 text-right">
-          <button type="button" onclick="openARModal('${tx.id}')" class="border border-swiss-ink bg-white px-2.5 py-1 text-[11px] font-mono font-semibold hover:bg-neutral-100">
+          <button type="button" data-action="payment" data-tx-id="${escapeHtml(tx.id)}" class="border border-swiss-ink bg-white px-2.5 py-1 text-[11px] font-mono font-semibold hover:bg-neutral-100">
             ${tx._remaining > 0 ? '+ Bayar / Cicil' : 'Riwayat'}
           </button>
         </td>
@@ -3953,6 +3975,9 @@ function ensureARModalDOM() {
       </form>
     </div>
   `;
+  delegateActions(el.querySelector('#ar-modal-history'), {
+    removePayment: ({ paymentId }) => deleteARPayment(paymentId)
+  });
   document.body.appendChild(el);
 }
 
@@ -4012,7 +4037,7 @@ async function openARModal(txId) {
         </div>
         <div class="flex items-center gap-2">
           <span class="font-mono font-bold text-emerald-600">${arFmtRp(p.amount)}</span>
-          ${canDel ? `<button type="button" onclick="deleteARPayment('${p.id}')" class="text-swiss-red font-mono text-xs px-1.5 hover:underline" title="Hapus pembayaran">✕</button>` : ''}
+          ${canDel ? `<button type="button" data-action="removePayment" data-payment-id="${escapeHtml(p.id)}" class="text-swiss-red font-mono text-xs px-1.5 hover:underline" title="Hapus pembayaran">✕</button>` : ''}
         </div>
       </div>
     `).join('');
@@ -4115,24 +4140,11 @@ async function exportARCSV() {
   if (openRows.length === 0) return showToast('Tidak ada piutang aktif untuk diexport.');
 
   const header = ['No Nota', 'Tanggal', 'Instansi / Customer', 'Jatuh Tempo', 'Total Nota', 'Terbayar', 'Sisa Piutang', 'Status'];
-  const lines = [header.join(',')].concat(openRows.map(r => [
-    `"${r._ref}"`,
-    `"${(r.transaction_date || '').substring(0, 10)}"`,
-    `"${r._customer.replace(/"/g, '""')}"`,
-    `"${r.due_date || ''}"`,
-    r._total,
-    r._paid,
-    r._remaining,
-    `"${r._status}"`
-  ].join(',')));
-
-  const blob = new Blob(['\uFEFF' + lines.join('\n')], { type: 'text/csv;charset=utf-8;' });
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement('a');
-  a.href = url;
-  a.download = `Rekap_Piutang_ATK_${new Date().toISOString().split('T')[0]}.csv`;
-  a.click();
-  URL.revokeObjectURL(url);
+  const rows = openRows.map(r => [
+    r._ref, (r.transaction_date || '').substring(0, 10), r._customer, r.due_date || '',
+    r._total, r._paid, r._remaining, r._status
+  ]);
+  downloadCSV(`Rekap_Piutang_ATK_${getLocalDateString()}.csv`, [header, ...rows]);
 }
 
 // 7) Integrasi otomatis saat login & pindah tab
@@ -4495,7 +4507,7 @@ window._supplyBooted = false;
 window._itemsRenderLimit = 50;
 
 // 1) Smart Reload: hanya tarik tabel yang relevan dengan tab yang sedang dibuka
-loadAllData = async function (forceFull = false) {
+async function loadAllData(forceFull = false) {
   document.body.classList.toggle('hide-prices', !canViewPrices());
   try {
     const isTabOpen = (id) => {
@@ -4563,10 +4575,19 @@ loadAllData = async function (forceFull = false) {
   } catch (err) {
     showToast('Gagal memuat data: ' + err.message, 'error');
   }
-};
+}
 
 // 2) Paginasi 50 baris untuk Master Barang (ringan di RAM)
-renderItemsTable = function () {
+delegateActions(document.getElementById('items-table-body'), {
+  edit: ({ itemId }) => openItemModal(itemId),
+  delete: ({ itemId, name }) => deleteItem(itemId, name),
+  more: () => {
+    window._itemsRenderLimit += 50;
+    renderItemsTable();
+  }
+});
+
+function renderItemsTable() {
   const q = (document.getElementById('search-item')?.value || '').toLowerCase();
   const catId = document.getElementById('filter-item-cat')?.value || '';
 
@@ -4590,7 +4611,7 @@ renderItemsTable = function () {
     const isLow = Number(i.current_stock) <= Number(i.min_stock);
     const unitsText = (i.item_units || []).map(u => {
       const pTag = canViewPrices() && Number(u.sell_price) > 0 ? ` (${formatRupiah(u.sell_price)})` : '';
-      return `1 ${escapeHtml(u.unit_name)} = ${u.conversion_factor} ${escapeHtml(i.base_unit)}${pTag}`;
+      return `1 ${escapeHtml(u.unit_name)} = ${escapeHtml(u.conversion_factor)} ${escapeHtml(i.base_unit)}${pTag}`;
     }).join('<br>') || '-';
     const cost = Number(i.avg_cost) || 0;
     const sell = Number(i.default_sell_price) || 0;
@@ -4613,8 +4634,8 @@ renderItemsTable = function () {
           ${isLoss ? '<div class="text-[10px] text-swiss-red font-bold">⚠ JUAL &lt; HPP</div>' : ''}
         </td>
         <td class="p-3 text-right space-x-2">
-          <button onclick="openItemModal('${i.id}')" class="font-mono text-[11px] underline">Edit</button>
-          <button onclick="deleteItem('${i.id}', '${escapeHtml(i.name)}')" class="font-mono text-[11px] text-swiss-red underline">Hapus</button>
+          <button type="button" data-action="edit" data-item-id="${escapeHtml(i.id)}" class="font-mono text-[11px] underline">Edit</button>
+          <button type="button" data-action="delete" data-item-id="${escapeHtml(i.id)}" data-name="${escapeHtml(i.name)}" class="font-mono text-[11px] text-swiss-red underline">Hapus</button>
         </td>
       </tr>
     `;
@@ -4624,7 +4645,7 @@ renderItemsTable = function () {
     ? `<tr>
         <td colspan="7" class="p-3 text-center bg-neutral-50 font-mono text-xs">
           <span class="text-swiss-muted mr-2">Menampilkan ${visible.length} dari ${filtered.length} barang</span>
-          <button type="button" onclick="window._itemsRenderLimit += 50; renderItemsTable();" class="border border-swiss-ink bg-white px-3 py-1 font-semibold hover:bg-neutral-100">
+          <button type="button" data-action="more" class="border border-swiss-ink bg-white px-3 py-1 font-semibold hover:bg-neutral-100">
             Muat 50 Lagi
           </button>
         </td>
@@ -4632,7 +4653,7 @@ renderItemsTable = function () {
     : '';
 
   tbody.innerHTML = rowsHtml + moreRow;
-};
+}
 
 // 3) Debounce input pencarian Master Barang & Stock Opname agar mengetik tetap mulus
 (function initSearchDebouncers() {
@@ -5319,34 +5340,6 @@ async function updateExistingTransaction(txId) {
   return submitTransaction(txId);
 }
 
-// Sisipkan tombol "Edit" di sebelah "Detail / Cetak" pada tabel Riwayat Transaksi
-if (typeof renderTransactionsTable === 'function') {
-  const _origRenderTxTableEdit = renderTransactionsTable;
-  renderTransactionsTable = function () {
-    _origRenderTxTableEdit();
-    if (!canEditTransaction()) return;
-    document.querySelectorAll('#tab-transactions tbody tr').forEach(tr => {
-      if (tr.querySelector('.btn-edit-tx')) return;
-      const btns = Array.from(tr.querySelectorAll('button, a'));
-      const detailBtn = btns.find(b => /detail/i.test(b.textContent));
-      const hasDeleteBtn = btns.some(b => /hapus/i.test(b.textContent));
-      if (!detailBtn || !hasDeleteBtn) return;
-
-      const onclickStr = detailBtn.getAttribute('onclick') || '';
-      const match = onclickStr.match(/['"]([0-9a-f-]{36})['"]/i) || onclickStr.match(/\(['"]([^'"]+)['"]\)/);
-      if (!match) return;
-
-      const editBtn = document.createElement('button');
-      editBtn.type = 'button';
-      editBtn.className = 'btn-edit-tx font-mono text-[11px] font-semibold underline text-amber-600 mr-2';
-      editBtn.textContent = 'Edit';
-      editBtn.onclick = () => startEditTransaction(match[1]);
-
-      detailBtn.parentNode.insertBefore(editBtn, detailBtn);
-    });
-  };
-}
-
 // ==========================================
 // 23. REFERENSI HARGA JUAL TERAKHIR DI MODAL EDIT BARANG
 // ==========================================
@@ -5750,37 +5743,6 @@ async function copyInTransaction(txId) {
 
   showToast(`+${details.length} barang dari ${tx.reference_no} masuk ke keranjang Keluar. Hapus/edit qty yang tidak dikirim.`);
   document.getElementById('tab-transactions')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
-}
-
-// Sisipkan tombol "+ Keluar" khusus pada baris transaksi MASUK di tabel Riwayat Transaksi
-if (typeof renderTransactionsTable === 'function') {
-  const _origRenderTxTableCopy = renderTransactionsTable;
-  renderTransactionsTable = function () {
-    _origRenderTxTableCopy();
-    document.querySelectorAll('#tab-transactions tbody tr').forEach(tr => {
-      if (tr.querySelector('.btn-copy-out')) return;
-      // Hanya tampil di baris yang berjenis MASUK
-      if (!/\bMASUK\b/i.test(tr.textContent)) return;
-
-      const btns = Array.from(tr.querySelectorAll('button, a'));
-      const detailBtn = btns.find(b => /detail/i.test(b.textContent));
-      if (!detailBtn) return;
-
-      const onclickStr = detailBtn.getAttribute('onclick') || '';
-      const match = onclickStr.match(/['"]([0-9a-f-]{36})['"]/i) || onclickStr.match(/\(['"]([^'"]+)['"]\)/);
-      if (!match) return;
-
-      const copyBtn = document.createElement('button');
-      copyBtn.type = 'button';
-      copyBtn.className = 'btn-copy-out font-mono text-[11px] font-semibold underline text-teal-700 mr-2';
-      copyBtn.textContent = '+ Keluar';
-      copyBtn.title = 'Salin barang dari nota masuk ini ke draft Stok Keluar';
-      copyBtn.onclick = () => appendInTxToOutCart(match[1], copyBtn);
-
-      const anchor = tr.querySelector('.btn-edit-tx') || detailBtn;
-      anchor.parentNode.insertBefore(copyBtn, anchor);
-    });
-  };
 }
 
 // Mulai aplikasi

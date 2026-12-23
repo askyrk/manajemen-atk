@@ -79,6 +79,16 @@
     const fmtRp = (n) => Number(n) > 0 ? 'Rp ' + Math.round(Number(n)).toLocaleString('id-ID') : 'Hubungi Admin';
     const esc = (s) => String(s || '').replace(/[&<>"']/g, m => ({ '&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;' }[m]));
 
+    function safeExternalUrl(url) {
+      if (typeof url !== 'string') return '';
+      try {
+        const parsed = new URL(url);
+        return ['https:', 'http:'].includes(parsed.protocol) ? parsed.href : '';
+      } catch {
+        return '';
+      }
+    }
+
     async function getSupabaseClient() {
       if (typeof db !== 'undefined' && db?.rpc) return db;
       if (typeof supabaseClient !== 'undefined' && supabaseClient?.rpc) return supabaseClient;
@@ -120,9 +130,10 @@
         ? (b.app_subtitle || 'Daftar Harga Resmi')
         : 'Veropsa Supply • Daftar Harga Resmi';
 
-      if (b.logo_url) {
+      const logo = safeExternalUrl(b.logo_url);
+      if (logo) {
         const img = document.getElementById('brand-logo');
-        img.src = b.logo_url;
+        img.src = logo;
         img.classList.remove('hidden');
       }
 
@@ -130,7 +141,7 @@
         const cleanWa = String(b.admin_wa).replace(/[^0-9]/g, '').replace(/^0/, '62');
         if (cleanWa) {
           const waBtn = document.getElementById('btn-wa-admin');
-          waBtn.href = `https://wa.me/${cleanWa}?text=${encodeURIComponent('Halo, saya ingin menanyakan ketersediaan barang dari katalog.')}`;
+          waBtn.href = safeExternalUrl(`https://wa.me/${cleanWa}?text=${encodeURIComponent('Halo, saya ingin menanyakan ketersediaan barang dari katalog.')}`);
           waBtn.classList.remove('hidden');
         }
       }
@@ -212,7 +223,7 @@
       const el = document.getElementById('category-chips');
       el.innerHTML = cats.map(c => {
         const active = c === activeCategory;
-        return `<button type="button" onclick="setCategory('${esc(c).replace(/'/g, "\\'")}')"
+        return `<button type="button" data-category="${esc(c)}"
           class="shrink-0 whitespace-nowrap px-3 py-1.5 sm:px-2.5 sm:py-1 rounded-md text-xs font-mono border transition ${active
             ? 'bg-neutral-900 text-white border-neutral-900'
             : 'bg-neutral-50 text-neutral-700 border-neutral-200 brand-border'}">
@@ -220,6 +231,11 @@
         </button>`;
       }).join('');
     }
+
+    document.getElementById('category-chips').addEventListener('click', event => {
+      const button = event.target.closest('button[data-category]');
+      if (button && event.currentTarget.contains(button)) setCategory(button.dataset.category);
+    });
 
     function setCategory(cat) {
       activeCategory = cat;
