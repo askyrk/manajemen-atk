@@ -441,10 +441,13 @@ function setItemsAndRefreshCart(itemRes) {
   for (const row of document.querySelectorAll('#cart-rows .cart-row')) {
     const select = row.querySelector('.cart-item');
     const selectedId = select.value;
-    // Jangan picu change karena dapat menimpa satuan dan harga draft.
+    // Muat ulang satuan tanpa menganggapnya sebagai penggantian barang.
     select.innerHTML = options;
     select.value = selectedId;
-    if (selectedId && !select.value) markMissingItem(row);
+    if (!selectedId) continue;
+    const item = state.items.find(i => i.id === selectedId);
+    if (item && select.value) refreshCartUnits(row, item);
+    else markMissingItem(row);
   }
 }
 
@@ -496,40 +499,55 @@ function removeCartRow(rowId) {
 function onCartItemChange(rowId) {
   const row = document.getElementById(rowId);
   const itemId = row.querySelector('.cart-item').value;
-  if (row.dataset.priceItemId !== itemId) {
+  const itemChanged = row.dataset.priceItemId !== itemId;
+  if (itemChanged) {
     row.dataset.priceItemId = itemId;
     delete row.dataset.manualPrice;
     clearPartnerPrice(row);
   }
-  const unitSelect = row.querySelector('.cart-unit');
   const item = state.items.find(i => i.id === itemId);
 
   if (!item) {
     if (row.dataset.editDetail === '1') markMissingItem(row);
-    unitSelect.innerHTML = '<option value="1|PCS">PCS</option>';
+    row.querySelector('.cart-unit').innerHTML = '<option value="1|PCS">PCS</option>';
     return;
   }
   delete row.dataset.missingItem;
   row.querySelector('.missing-item-warning')?.remove();
+  refreshCartUnits(row, item, itemChanged);
+  if (itemChanged) recallRowPrice(row);
+}
 
+function refreshCartUnits(row, item, itemChanged = false) {
+  const unitSelect = row.querySelector('.cart-unit');
+  const previousValue = unitSelect.value;
+  const previousUnit = previousValue.split('|')[1]?.trim().toUpperCase();
   let opts = `<option value="1|${escapeHtml(item.base_unit)}">${escapeHtml(item.base_unit)} (x1)</option>`;
   (item.item_units || []).forEach(u => {
     const priceTag = canViewPrices() && Number(u.sell_price) > 0 ? ` — ${formatRupiah(u.sell_price)}` : '';
     opts += `<option value="${escapeHtml(u.conversion_factor)}|${escapeHtml(u.unit_name)}">${escapeHtml(u.unit_name)} (x${escapeHtml(u.conversion_factor)}${priceTag})</option>`;
   });
   unitSelect.innerHTML = opts;
-  recalcRow(rowId);
-  recallRowPrice(row);
+  // Nama satuan tetap sama meski faktor konversi di Master Barang berubah.
+  const retained = !itemChanged && Array.from(unitSelect.options).find(
+    option => option.value.split('|')[1].trim().toUpperCase() === previousUnit
+  );
+  if (retained) unitSelect.value = retained.value;
+
+  // Beri OCR kesempatan mencocokkan satuan sebelum menghitung jumlah dasar.
+  row.dispatchEvent(new CustomEvent('cart-units-updated', { detail: { unitRetained: Boolean(retained) } }));
+  const updatePrice = itemChanged || (!window._editingTxId && previousValue !== unitSelect.value);
+  recalcRow(row.id, updatePrice);
 }
 
-function recalcRow(rowId) {
+function recalcRow(rowId, updatePrice = true) {
   const row = document.getElementById(rowId);
   const qty = Number(row.querySelector('.cart-qty').value) || 0;
   const [factor] = row.querySelector('.cart-unit').value.split('|');
   const baseQty = qty * (Number(factor) || 1);
   const preview = row.querySelector('.cart-base-preview');
   if (preview) preview.textContent = `= ${baseQty} base`;
-  autoFillRowPrice(rowId);
+  if (updatePrice) autoFillRowPrice(rowId);
 }
 
 function recalcGrandTotal() {
@@ -3447,8 +3465,6 @@ if (typeof buildCommandList === 'function') {
 
   function chooseOption(opt) {
     if (!activeSelect || !activeInput || !opt) return;
-    // Memilih ulang barang yang sama tidak boleh mereset satuan hasil scan.
-    if (activeSelect.classList.contains('cart-item') && activeSelect.value === opt.value) return closeMenu();
     activeSelect.value = opt.value;
     activeInput.value = opt.textContent.trim();
     activeSelect.dispatchEvent(new Event('change', { bubbles: true }));

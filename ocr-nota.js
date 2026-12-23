@@ -60,18 +60,20 @@
 
   function confirmUnit(row) {
     delete row.dataset.ocrUnitUnmatched;
+    delete row.dataset.ocrUnit;
     row.querySelector('.ocr-unit-warning')?.remove();
   }
 
-  function selectUnit(row, unit, replacingItem = false) {
+  function selectUnit(row) {
     const units = row.querySelector('.cart-unit');
-    const key = normalize(unit);
-    const option = key && Array.from(units.options).find(o => normalize(o.value.split('|')[1]) === key);
-    confirmUnit(row);
+    const unit = row.dataset.ocrUnit;
+    const option = unit && Array.from(units.options).find(o => normalize(o.value.split('|')[1]).toUpperCase() === unit);
     if (option) {
       units.value = option.value;
-    } else if (!replacingItem) {
+      confirmUnit(row);
+    } else {
       row.dataset.ocrUnitUnmatched = '1';
+      row.querySelector('.ocr-unit-warning')?.remove();
       const warning = document.createElement('p');
       warning.className = 'ocr-unit-warning mt-1 text-xs font-semibold text-amber-800';
       warning.textContent = `Nota: "${unit || 'tidak terbaca'}" — cek satuan & konversi`;
@@ -83,7 +85,6 @@
       warning.appendChild(confirm);
       units.after(warning);
     }
-    recalcRow(row.id);
   }
 
   function appendItem(line, fingerprint) {
@@ -91,13 +92,20 @@
     addCartRow();
     const row = cart.lastElementChild;
     row.dataset.ocrFile = fingerprint;
+    const normalizedOcrUnit = normalize(line.unit).toUpperCase();
+    if (normalizedOcrUnit) row.dataset.ocrUnit = normalizedOcrUnit;
     const select = row.querySelector('.cart-item');
+    row.addEventListener('cart-units-updated', ({ detail }) => {
+      // Konfirmasi hanya berlaku untuk barang dan satuan yang dipilih sebelumnya.
+      if (detail.unitRetained && row.dataset.ocrUnitUnmatched !== '1') return;
+      if (normalizedOcrUnit) row.dataset.ocrUnit = normalizedOcrUnit;
+      selectUnit(row);
+    });
     row.querySelector('.cart-unit').addEventListener('change', () => confirmUnit(row));
     row.querySelector('.cart-qty').value = line.qty;
     if (item) {
       select.value = item.id;
       onCartItemChange(row.id);
-      selectUnit(row, line.unit);
     } else {
       row.dataset.ocrUnmatched = '1';
       row.classList.remove('bg-neutral-50', 'border-swiss-line');
@@ -107,19 +115,13 @@
       note.textContent = 'Nota: "' + line.raw_name + '" — pilih manual atau tambah di Master Barang';
       row.firstElementChild.appendChild(note);
     }
-    let previousItem = select.value;
     select.addEventListener('change', () => {
-      if (select.value === previousItem) return;
-      const replacingItem = Boolean(previousItem);
-      previousItem = select.value;
       if (!select.value) {
-        confirmUnit(row);
         row.dataset.ocrUnmatched = '1';
         row.classList.add('bg-amber-50', 'border-amber-300');
         return;
       }
       delete row.dataset.ocrUnmatched;
-      selectUnit(row, line.unit, replacingItem);
       row.querySelector('.ocr-note')?.remove();
       row.classList.remove('bg-amber-50', 'border-amber-300');
       row.classList.add('bg-neutral-50', 'border-swiss-line');
