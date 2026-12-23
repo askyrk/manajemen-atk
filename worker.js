@@ -1,4 +1,9 @@
-const models = ['gemini-2.5-flash', 'gemini-2.5-flash-lite', 'gemini-2.0-flash'];
+const models = [
+  'gemini-2.5-flash',
+  'gemini-2.5-flash-lite',
+  'gemini-flash-latest',
+  'gemini-flash-lite-latest'
+];
 const text = { type: 'STRING' };
 const optionalText = { ...text, nullable: true };
 const rupiah = { type: 'INTEGER' };
@@ -56,6 +61,8 @@ async function scanNota(request, env) {
     generationConfig: { responseMimeType: 'application/json', responseSchema, temperature: 0 }
   });
 
+  const attempts = [];
+
   for (const model of models) {
     const url = 'https://generativelanguage.googleapis.com/v1beta/models/' + model + ':generateContent';
     let response;
@@ -67,14 +74,14 @@ async function scanNota(request, env) {
         headers: { 'Content-Type': 'application/json', 'x-goog-api-key': key }
       });
     } catch {
-      return error(502, 'Gagal menghubungi server Gemini. Coba lagi nanti.');
+      attempts.push(`${model} [TIMEOUT]`);
+      continue;
     }
 
     if (response.status === 429 || response.status === 503 || response.status === 404) {
-      await response.body?.cancel();
-      if (model === models.at(-1)) {
-        return error(response.status, `Gemini (${model}) error ${response.status}: sibuk, kuota habis, atau model tidak tersedia.`);
-      }
+      const errData = await response.json().catch(() => null);
+      const shortMsg = errData?.error?.message?.slice(0, 120) || `HTTP ${response.status}`;
+      attempts.push(`${model} [${response.status}]: ${shortMsg}`);
       continue;
     }
 
@@ -104,10 +111,12 @@ async function scanNota(request, env) {
         return Response.json(nota, { headers: { 'Cache-Control': 'no-store' } });
       }
     } catch {
-      // Respons kosong, diblokir, atau JSON terpotong.
+      attempts.push(`${model} [BAD_JSON]`);
+      continue;
     }
-    return error(502, 'Hasil scan tidak terbaca. Coba foto yang lebih jelas.');
   }
+
+  return error(502, `Semua model gagal: ${attempts.join(' | ')}`);
 }
 
 export default {
