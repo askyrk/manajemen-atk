@@ -8,4 +8,5 @@ functions/
 tests/
 worker.js
 wrangler.toml
+wrangler.jsonc
 README.md
