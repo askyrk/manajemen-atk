@@ -5780,6 +5780,158 @@ if (typeof saveTransaction === 'function') {
     return res;
   };
 }
+// ==========================================
+// 25. SALIN NOTA MASUK KE DRAFT STOK KELUAR (BISA GABUNG MULTI-TOKO & EDIT)
+// ==========================================
+async function appendInTxToOutCart(txId) {
+  if (window._editingTxId) {
+    return showToast('Batalkan atau simpan Mode Edit dulu sebelum menyalin nota.', 'error');
+  }
+
+  const tx = (state.transactions || []).find(t => t.id === txId);
+  if (!tx) return showToast('Data nota tidak ditemukan.', 'error');
+
+  showToast(`Menyalin barang dari ${tx.reference_no}...`);
+
+  // Hemat egress: ambil kolom rincian yang diperlukan saja
+  const { data: details, error } = await db
+    .from('transaction_items')
+    .select('item_id, input_qty, input_unit, conversion_factor, base_qty')
+    .eq('transaction_id', txId)
+    .order('created_at', { ascending: true });
+
+  if (error) return showToast('Gagal mengambil rincian nota: ' + error.message, 'error');
+  if (!details || details.length === 0) return showToast('Nota ini tidak memiliki rincian barang.', 'error');
+
+  const typeEl = document.getElementById('tx-type');
+  const container = document.getElementById('cart-rows');
+
+  // Jika form belum di mode KELUAR, pindah ke KELUAR dan bersihkan keranjang lama
+  if (typeEl && typeEl.value !== 'OUT') {
+    typeEl.value = 'OUT';
+    if (typeof onTxTypeChange === 'function') onTxTypeChange();
+    if (container) container.innerHTML = '';
+  } else if (container) {
+    // Jika sudah di mode KELUAR (gabung beberapa toko), hapus baris kosong saja
+    container.querySelectorAll('.cart-row').forEach(r => {
+      const sel = r.querySelector('select.cart-item');
+      if (!sel || !sel.value) r.remove();
+    });
+  }
+
+  // Muat harga terakhir instansi jika Partner sudah dipilih lebih dulu
+  const partnerId = document.getElementById('tx-partner')?.value;
+  let partnerPriceMap = {};
+  if (partnerId && typeof loadPartnerLastPrices === 'function') {
+    partnerPriceMap = await loadPartnerLastPrices(partnerId);
+  }
+
+  details.forEach(d => {
+    addCartRow();
+    const row = container.lastElementChild;
+    if (!row) return;
+
+    const sel = row.querySelector('select.cart-item');
+    sel.value = d.item_id || '';
+    if (typeof onCartItemChange === 'function') onCartItemChange(row.id);
+
+    const qtyInput = row.querySelector('.cart-qty');
+    const qtyVal = Number(d.input_qty ?? Math.abs(d.base_qty)) || 1;
+    if (qtyInput) qtyInput.value = qtyVal;
+
+    const unitSel = row.querySelector('.cart-unit');
+    const factor = Number(d.conversion_factor) || 1;
+    const unitName = d.input_unit || 'PCS';
+    const targetVal = `${factor}|${unitName}`;
+    if (unitSel) {
+      if (!Array.from(unitSel.options).some(o => o.value === targetVal)) {
+        const opt = document.createElement('option');
+        opt.value = targetVal;
+        opt.textContent = `${unitName} (x${factor})`;
+        unitSel.appendChild(opt);
+      }
+      unitSel.value = targetVal;
+    }
+
+    // Hitung ulang subtotal sesuai Qty & Satuan (prioritas: harga terakhir instansi -> harga standar)
+    const pInfo = partnerPriceMap[d.item_id];
+    if (pInfo && typeof applyPartnerPriceToRow === 'function') {
+      applyPartnerPriceToRow(row, pInfo);
+    } else if (qtyInput) {
+      qtyInput.dispatchEvent(new Event('input', { bubbles: true }));
+    }
+  });
+
+  // Sinkronkan teks kotak pencarian barang di tiap baris
+  setTimeout(() => {
+    if (typeof syncAllCartSearchInputs === 'function') {
+      syncAllCartSearchInputs();
+    } else {
+      document.querySelectorAll('.cart-row').forEach(row => {
+        const sel = row.querySelector('select.cart-item');
+        const ssInput = row.querySelector('.ss-input');
+        if (sel && ssInput) {
+          const chosen = sel.options[sel.selectedIndex];
+          ssInput.value = (chosen && chosen.value) ? chosen.textContent.trim() : '';
+        }
+      });
+    }
+    if (typeof recalcGrandTotal === 'function') recalcGrandTotal();
+  }, 200);
+
+  showToast(`+${details.length} barang dari ${tx.reference_no} masuk ke keranjang Keluar. Hapus/edit qty yang tidak dikirim.`);
+  document.getElementById('tab-transactions')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+}
+
+// Jika user salin nota dulu baru pilih Instansi, otomatis terapkan harga instansi ke semua baris di keranjang
+document.getElementById('tx-partner')?.addEventListener('change', async function () {
+  if (window._editingTxId) return;
+  if (document.getElementById('tx-type')?.value !== 'OUT' || !this.value) return;
+  if (typeof loadPartnerLastPrices !== 'function' || typeof applyPartnerPriceToRow !== 'function') return;
+
+  const map = await loadPartnerLastPrices(this.value);
+  document.querySelectorAll('#cart-rows .cart-row').forEach(row => {
+    const itemId = row.querySelector('select.cart-item')?.value;
+    if (!itemId) return;
+    if (map[itemId]) {
+      applyPartnerPriceToRow(row, map[itemId]);
+    } else {
+      delete row.dataset.partnerUnitPrice;
+      if (typeof setRowPriceHint === 'function') setRowPriceHint(row, '');
+    }
+  });
+});
+
+// Sisipkan tombol "+ Keluar" khusus pada baris transaksi MASUK di tabel Riwayat Transaksi
+if (typeof renderTransactionsTable === 'function') {
+  const _origRenderTxTableCopy = renderTransactionsTable;
+  renderTransactionsTable = function () {
+    _origRenderTxTableCopy();
+    document.querySelectorAll('#tab-transactions tbody tr').forEach(tr => {
+      if (tr.querySelector('.btn-copy-out')) return;
+      // Hanya tampil di baris yang berjenis MASUK
+      if (!/\bMASUK\b/i.test(tr.textContent)) return;
+
+      const btns = Array.from(tr.querySelectorAll('button, a'));
+      const detailBtn = btns.find(b => /detail/i.test(b.textContent));
+      if (!detailBtn) return;
+
+      const onclickStr = detailBtn.getAttribute('onclick') || '';
+      const match = onclickStr.match(/['"]([0-9a-f-]{36})['"]/i) || onclickStr.match(/\(['"]([^'"]+)['"]\)/);
+      if (!match) return;
+
+      const copyBtn = document.createElement('button');
+      copyBtn.type = 'button';
+      copyBtn.className = 'btn-copy-out font-mono text-[11px] font-semibold underline text-teal-700 mr-2';
+      copyBtn.textContent = '+ Keluar';
+      copyBtn.title = 'Salin barang dari nota masuk ini ke draft Stok Keluar';
+      copyBtn.onclick = () => appendInTxToOutCart(match[1]);
+
+      const anchor = tr.querySelector('.btn-edit-tx') || detailBtn;
+      anchor.parentNode.insertBefore(copyBtn, anchor);
+    });
+  };
+}
 
 // Mulai aplikasi
 checkSession();
