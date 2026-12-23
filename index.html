@@ -589,10 +589,18 @@
     }
     /* Pengaman UI jika izin lihat harga/HPP dimatikan */
     body.hide-prices .price-sensitive,
-    body.hide-prices #kpi-stock-value {
-      filter: blur(6px);
-      user-select: none;
-      pointer-events: none;
+    body.hide-prices .unit-sell-price,
+    body.hide-prices #item-sell-price-ref-box,
+    body.hide-prices #tx-shipping-box,
+    body.hide-prices #tx-ar-box,
+    body.hide-prices #tab-prices,
+    body.hide-prices #tab-pricing,
+    body.hide-prices #ar-panel-section,
+    body.hide-prices #kpi-ar-card,
+    body.hide-prices button[onclick^="export"],
+    body.hide-prices #btn-export-lembaga-xlsx,
+    body.hide-prices #btn-export-nota-beli-xlsx {
+      display: none !important;
     }
   </style>
   <!-- SEARCHABLE DROPDOWN BARANG -->
@@ -1014,7 +1022,7 @@
                 <th class="p-3">Kategori</th>
                 <th class="p-3">Stok Tersedia (Otomatis)</th>
                 <th class="p-3">Konversi Satuan</th>
-                <th class="p-3">HPP / Harga Jual</th>
+                <th class="price-sensitive p-3">HPP / Harga Jual</th>
                 <th class="p-3 text-right">Aksi</th>
               </tr>
             </thead>
@@ -1713,7 +1721,7 @@
           </div>
         </div>
 <!-- Manajemen Harga & Kalkulator Margin -->
-        <div class="border-t border-swiss-line pt-3 space-y-2">
+        <div class="price-sensitive border-t border-swiss-line pt-3 space-y-2">
           <label class="block font-mono text-[11px] uppercase font-semibold">Harga & Kalkulator Margin (Per Satuan Terkecil)</label>
           <div class="grid grid-cols-3 gap-2">
             <div>
@@ -1825,7 +1833,7 @@
   </div>
   <script src="config.js"></script>
   <script src="supply-sso.js?v=1"></script>
-  <script src="app.js?v=3"></script>
+  <script src="app.js?v=4"></script>
   <script src="ocr-nota.js"></script>
   <!-- MODAL DAFTAR AKUN STAF -->
   <div id="modal-register" class="hidden fixed inset-0 bg-black/60 z-50 flex items-center justify-center p-4">

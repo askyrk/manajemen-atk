@@ -19,7 +19,41 @@ let state = {
 // ==========================================
 // UTILITAS & FORMATTER
 // ==========================================
+function getActiveCompanyId() {
+  return state.company?.id || state.userProfile?.company_id || null;
+}
+
+function requireCompanyId() {
+  const companyId = getActiveCompanyId();
+  if (!companyId) showToast('Perusahaan aktif tidak ditemukan. Silakan login ulang.', 'error');
+  return companyId;
+}
+
+function companyRead(table, columns) {
+  const companyId = getActiveCompanyId();
+  const query = db.from(table).select(columns);
+  return companyId ? query.eq('company_id', companyId) : query;
+}
+
+function isCompanyAdmin() {
+  const p = state.profile;
+  if (!p || p.is_active === false) return false;
+  const roles = ['owner', 'admin', 'super_admin', 'company_admin', 'superadmin'];
+  return p.is_super_admin === true || roles.includes(state.companyRole) || roles.includes(p.role);
+}
+
+function canDeleteTransaction() {
+  return isCompanyAdmin() ||
+    (state.profile?.is_active !== false && state.profile?.can_delete_tx === true);
+}
+
+function canViewPrices() {
+  return state.profile?.is_active !== false &&
+    (state.profile?.is_super_admin === true || state.profile?.can_view_prices === true);
+}
+
 function formatRupiah(num) {
+  if (!canViewPrices()) return '-';
   return 'Rp ' + Math.round(Number(num) || 0).toLocaleString('id-ID');
 }
 
@@ -229,11 +263,11 @@ async function loadAllData() {
   try {
     const [setRes, catRes, partRes, itemRes, txRes, ppRes] = await Promise.all([
       db.from('app_settings').select('*').eq('id', 1).single(),
-      db.from('categories').select('*').order('name'),
-      db.from('partners').select('*').order('name'),
-      db.from('items').select('*, categories(name), item_units(*)').order('name'),
-      db.from('transactions').select('*, partners(name, type)').order('transaction_date', { ascending: false }).order('created_at', { ascending: false }).limit(200),
-      db.from('partner_prices').select('*, partners(name, type), items(sku, name, base_unit, avg_cost, default_sell_price, item_units(*))').order('updated_at', { ascending: false })
+      companyRead('categories', '*').order('name'),
+      companyRead('partners', '*').order('name'),
+      companyRead('items', '*, categories(name), item_units(*)').order('name'),
+      companyRead('transactions', '*, partners(name, type)').order('transaction_date', { ascending: false }).order('created_at', { ascending: false }).limit(200),
+      companyRead('partner_prices', '*, partners(name, type), items(sku, name, base_unit, avg_cost, default_sell_price, item_units(*))').order('updated_at', { ascending: false })
     ]);
 
     if (setRes.data) state.settings = setRes.data;
@@ -398,6 +432,7 @@ function autoFillRowPrice(rowId) {
 }
 
 function resetCart() {
+  setPaymentFields();
   partnerPriceSequence++;
   document.dispatchEvent(new Event('tx-draft-reset'));
   document.getElementById('cart-rows').innerHTML = '';
@@ -432,7 +467,7 @@ function addCartRow() {
         <option value="1|PCS">PCS</option>
       </select>
     </div>
-    <div class="md:col-span-3">
+    <div class="price-sensitive md:col-span-3">
       <label class="block font-mono text-[10px] uppercase text-swiss-muted mb-1">Total Harga Baris (Rp)</label>
       <input type="number" min="0" value="0" class="cart-subtotal swiss-input text-xs font-mono" oninput="recalcGrandTotal()" placeholder="0" />
     </div>
@@ -472,7 +507,7 @@ function onCartItemChange(rowId) {
 
   let opts = `<option value="1|${escapeHtml(item.base_unit)}">${escapeHtml(item.base_unit)} (x1)</option>`;
   (item.item_units || []).forEach(u => {
-    const priceTag = Number(u.sell_price) > 0 ? ` — ${formatRupiah(u.sell_price)}` : '';
+    const priceTag = canViewPrices() && Number(u.sell_price) > 0 ? ` — ${formatRupiah(u.sell_price)}` : '';
     opts += `<option value="${u.conversion_factor}|${escapeHtml(u.unit_name)}">${escapeHtml(u.unit_name)} (x${u.conversion_factor}${priceTag})</option>`;
   });
   unitSelect.innerHTML = opts;
@@ -598,7 +633,22 @@ async function uploadReceiptToDrive(file, dateStr, refNo, indexSuffix = '') {
 }
 
 async function saveTransaction() {
+  const unresolved = Array.from(document.querySelectorAll('#cart-rows .cart-row')).some(row =>
+    row.dataset.ocrUnmatched === '1' ||
+    (row.querySelector('.ocr-note') && !row.querySelector('.cart-item').value)
+  );
+  if (unresolved) {
+    return showToast('Pilih barang atau hapus baris kuning hasil scan sebelum menyimpan.', 'error');
+  }
+  return window._editingTxId ? updateExistingTransaction(window._editingTxId) : submitTransaction(null);
+}
+
+async function submitTransaction(txId) {
+  const companyId = requireCompanyId();
+  if (!companyId) return;
+  const original = txId ? window._editingTxOrig : null;
   const btn = document.getElementById('btn-save-tx');
+  if (btn.disabled) return;
   const type = document.getElementById('tx-type').value;
   const txDate = document.getElementById('tx-date').value;
   const refNo = document.getElementById('tx-ref').value.trim();
@@ -616,85 +666,82 @@ async function saveTransaction() {
     const itemId = r.querySelector('.cart-item').value;
     const inputQty = Number(r.querySelector('.cart-qty').value);
     const [factorStr, inputUnit] = r.querySelector('.cart-unit').value.split('|');
-    const factor = Number(factorStr) || 1;
-    const subtotal = Number(r.querySelector('.cart-subtotal').value) || 0;
+    const factor = Number(factorStr);
+    const subtotal = Number(r.querySelector('.cart-subtotal').value);
 
     if (!itemId) continue;
     if (!inputQty || (type !== 'ADJUSTMENT' && inputQty <= 0)) {
       return showToast('Qty harus lebih dari 0 (kecuali Stock Opname boleh negatif).', 'error');
     }
 
-    const baseQty = inputQty * factor;
-    const unitPrice = baseQty !== 0 ? subtotal / Math.abs(baseQty) : 0;
-    const itemObj = state.items.find(i => i.id === itemId);
-    const lockedCost = type === 'OUT' ? (Number(itemObj?.avg_cost) || 0) : unitPrice;
-
-    itemsPayload.push({
-      transaction_type: type,
-      item_id: itemId,
-      input_qty: inputQty,
-      input_unit: inputUnit,
-      conversion_factor: factor,
-      base_qty: baseQty,
-      unit_price: unitPrice,
-      cost_price: lockedCost,
-      subtotal
-    });
+    if (!Number.isFinite(inputQty) || !Number.isFinite(factor) || factor <= 0 || !Number.isFinite(subtotal)) {
+      return showToast('Periksa jumlah, satuan, dan subtotal barang.', 'error');
+    }
+    itemsPayload.push({ item_id: itemId, input_qty: inputQty, input_unit: inputUnit, conversion_factor: factor, subtotal });
   }
 
   if (itemsPayload.length === 0) {
     return showToast('Pilih minimal 1 barang di daftar keranjang.', 'error');
   }
 
+  const status = type === 'OUT' ? document.getElementById('tx-ar-status')?.value || 'UNPAID' : null;
+  const shipping = type === 'ADJUSTMENT' ? 0 : Math.max(0, Number(document.getElementById('tx-shipping-cost')?.value) || 0);
+  const shippingNote = document.getElementById('tx-shipping-note')?.value.trim();
+  const args = {
+    p_company_id: companyId, p_reference_no: refNo, p_transaction_date: txDate,
+    p_type: type, p_partner_id: partnerId, p_notes: notes,
+    p_payment_status: status,
+    p_due_date: status && status !== 'PAID' ? document.getElementById('tx-ar-due-date')?.value || null : null,
+    p_shipping_cost: shipping,
+    p_shipping_note: type === 'ADJUSTMENT' ? null : shippingNote || (type === 'OUT' && shipping > 0 ? 'GRAB' : ''),
+    p_items: itemsPayload
+  };
+  if (txId) {
+    args.p_transaction_id = txId;
+    args.p_expected_updated_at = window._editingTxUpdatedAt || null;
+  }
+
   btn.disabled = true;
-
   try {
-    let receiptUrl = null;
-    if (receiptFiles.length > 0) {
-      const uploadedUrls = [];
-      for (let i = 0; i < receiptFiles.length; i++) {
-        btn.textContent = receiptFiles.length > 1
-          ? `Mengupload foto ${i + 1}/${receiptFiles.length}...`
-          : 'Mengupload foto nota...';
-        const suffix = receiptFiles.length > 1 ? `_${i + 1}` : '';
-        const url = await uploadReceiptToDrive(receiptFiles[i], txDate, refNo, suffix);
-        uploadedUrls.push(url);
-      }
-      receiptUrl = uploadedUrls.join(' | ');
+    const urls = parseReceiptUrls(original?.receipt_url);
+    for (const file of receiptFiles) {
+      btn.textContent = 'Mengupload foto nota...';
+      const suffix = txId || receiptFiles.length > 1 ? `_${urls.length + 1}` : '';
+      urls.push(await uploadReceiptToDrive(file, txDate, refNo, suffix));
     }
-
+    args.p_receipt_url = urls.join(' | ') || null;
+    if (getActiveCompanyId() !== companyId || window._editingTxId !== txId ||
+        (txId && original !== window._editingTxOrig)) {
+      return showToast('Perusahaan atau mode transaksi berubah. Periksa kembali draft.', 'error');
+    }
     btn.textContent = 'Menyimpan transaksi...';
+    const { data: res, error } = txId
+      ? await db.rpc('supply_update_transaction', args)
+      : await db.rpc('supply_create_transaction', args);
+    if (error) throw error;
 
-    const { data: txData, error: txErr } = await db
-      .from('transactions')
-      .insert([{
-        reference_no: refNo,
-        transaction_date: txDate,
-        type,
-        partner_id: partnerId,
-        receipt_url: receiptUrl,
-        notes,
-        created_by: state.user.id
-      }])
-      .select()
-      .single();
-
-    if (txErr) throw txErr;
-
-    const detailRows = itemsPayload.map(p => ({ ...p, transaction_id: txData.id }));
-    const { error: detErr } = await db.from('transaction_items').insert(detailRows);
-    if (detErr) throw detErr;
-
-    invalidatePartnerPrices(partnerId);
+    invalidatePartnerPrices(res?.old_partner_id || original?.partner_id, res?.partner_id || partnerId);
     showToast(`Transaksi ${refNo} berhasil disimpan!`);
+    if (res?.overpaid === true) {
+      showToast('Peringatan: total cicilan tercatat melebihi total nota baru. Periksa riwayat pembayaran.', 'error');
+    }
+    if (window._editingTxId === txId && (!txId || original === window._editingTxOrig)) {
+      if (txId) cancelEditTransaction();
+      else {
+        onTxTypeChange();
+        resetCart();
+      }
+    }
     await loadAllData();
-    onTxTypeChange();
-    resetCart();
+    if (type === 'OUT' || original?.type === 'OUT') await loadARData();
   } catch (err) {
+    if (err.message?.includes('Konflik edit:')) {
+      return showToast('Konflik edit: nota sudah berubah. Draft tetap terbuka. Periksa perubahan sebelum memuat ulang nota.', 'error');
+    }
     showToast('Gagal menyimpan: ' + err.message, 'error');
   } finally {
     btn.disabled = false;
-    btn.textContent = 'Simpan Transaksi';
+    btn.textContent = window._editingTxId ? 'Simpan Perubahan Nota' : 'Simpan Transaksi';
   }
 }
 
@@ -742,9 +789,11 @@ async function openTxDetail(txId) {
   const tx = state.transactions.find(t => t.id === txId);
   if (!tx) return;
 
-  const { data: details, error } = await db
-    .from('transaction_items')
-    .select('*, items(sku, name, base_unit)')
+  const companyId = requireCompanyId();
+  if (!companyId) return;
+  const { data: details, error } = await db.from('transaction_items')
+    .select('input_qty, input_unit, base_qty, subtotal, items(sku, name, base_unit)')
+    .eq('company_id', companyId)
     .eq('transaction_id', txId);
 
   if (error) return showToast(error.message, 'error');
@@ -799,14 +848,19 @@ function closeTxDetailModal() {
 }
 
 async function deleteTransaction(txId, refNo) {
+  if (!canDeleteTransaction()) return showToast('Anda tidak memiliki izin menghapus transaksi.', 'error');
+  const companyId = requireCompanyId();
+  if (!companyId) return;
   if (!confirm(`Hapus transaksi ${refNo}? Stok barang akan otomatis dikembalikan seperti semula.`)) return;
-  const partnerId = state.transactions.find(t => t.id === txId)?.partner_id;
-  const { error, count } = await db.from('transactions').delete({ count: 'exact' }).eq('id', txId);
+  const tx = state.transactions.find(t => t.id === txId);
+  const { data, error } = await db.rpc('supply_delete_transaction', {
+    p_company_id: companyId, p_transaction_id: txId
+  });
   if (error) return showToast('Gagal menghapus: ' + error.message, 'error');
-  if (count === 0) return showToast('Transaksi tidak ditemukan atau tidak dapat dihapus.', 'error');
-  invalidatePartnerPrices(partnerId);
+  invalidatePartnerPrices(tx?.partner_id, data?.partner_id, data?.old_partner_id);
   showToast(`Transaksi ${refNo} dihapus & stok dikembalikan.`);
   await loadAllData();
+  if (tx?.type === 'OUT') await loadARData();
 }
 
 // ==========================================
@@ -831,7 +885,7 @@ function renderItemsTable() {
   tbody.innerHTML = filtered.map(i => {
     const isLow = Number(i.current_stock) <= Number(i.min_stock);
     const unitsText = (i.item_units || []).map(u => {
-      const pTag = Number(u.sell_price) > 0 ? ` (${formatRupiah(u.sell_price)})` : '';
+      const pTag = canViewPrices() && Number(u.sell_price) > 0 ? ` (${formatRupiah(u.sell_price)})` : '';
       return `1 ${escapeHtml(u.unit_name)} = ${u.conversion_factor} ${escapeHtml(i.base_unit)}${pTag}`;
     }).join('<br>') || '-';
     const cost = Number(i.avg_cost) || 0;
@@ -846,7 +900,7 @@ function renderItemsTable() {
         <td class="p-3">${escapeHtml(i.categories?.name || '-')}</td>
         <td class="p-3 font-mono font-bold ${isLow ? 'text-swiss-red' : ''}">${formatStockBreakdown(i)}</td>
         <td class="p-3 font-mono text-[11px] text-swiss-muted">${unitsText}</td>
-        <td class="p-3 font-mono text-[11px]">
+        <td class="price-sensitive p-3 font-mono text-[11px]">
           <div class="text-swiss-muted">HPP: ${formatRupiah(cost)}</div>
           <div class="font-bold ${isLoss ? 'text-swiss-red' : ''}">
             Jual: ${sell > 0 ? formatRupiah(sell) : '-'}
@@ -930,7 +984,7 @@ function addUnitRow(unitName = '', factor = '', sellPrice = '') {
   const container = document.getElementById('item-units-container');
   const div = document.createElement('div');
   div.className = 'unit-row grid grid-cols-12 gap-1.5 items-center';
-  const priceVal = Number(sellPrice) > 0 ? Math.round(Number(sellPrice)) : '';
+  const priceVal = Number(sellPrice) > 0 ? Number(sellPrice) : '';
   div.innerHTML = `
     <input type="text" placeholder="BOX/PAK" value="${escapeHtml(unitName)}" class="unit-name swiss-input text-xs font-mono uppercase col-span-4" required />
     <input type="number" min="2" step="any" placeholder="Isi (5/12)" value="${factor}" class="unit-factor swiss-input text-xs font-mono col-span-3" required />
@@ -954,6 +1008,10 @@ document.getElementById('form-item').addEventListener('submit', async (e) => {
     default_sell_price: Number(document.getElementById('item-sell-price').value) || 0
   };
 
+  if (!canViewPrices()) {
+    delete payload.avg_cost;
+    delete payload.default_sell_price;
+  }
   try {
     let savedId = id;
     if (id) {
@@ -1006,9 +1064,7 @@ async function loadStockCard() {
     return;
   }
 
-  const { data, error } = await db
-    .from('transaction_items')
-    .select('*, transactions(reference_no, transaction_date, type, partners(name))')
+  const { data, error } = await companyRead('transaction_items', '*, transactions(reference_no, transaction_date, type, partners(name))')
     .eq('item_id', itemId)
     .order('created_at', { ascending: false });
 
@@ -1074,6 +1130,7 @@ function downloadCSV(filename, rows) {
 }
 
 function exportStockSummaryCSV() {
+  if (!canViewPrices()) return showToast('Anda tidak memiliki izin ekspor nilai transaksi.', 'error');
   const header = ['SKU', 'Nama Barang', 'Kategori', 'Stok (Base)', 'Satuan Terkecil', 'Stok Pecahan', 'Stok Min', 'HPP (Rp)', 'Harga Jual (Rp)', 'Lokasi'];
   const rows = state.items.map(i => [
     i.sku, i.name, i.categories?.name || '', i.current_stock, i.base_unit, formatStockPlain(i), i.min_stock, Math.round(i.avg_cost || 0), Math.round(i.default_sell_price || 0), i.location || ''
@@ -1082,9 +1139,8 @@ function exportStockSummaryCSV() {
 }
 
 async function exportTransactionsCSV() {
-  const { data, error } = await db
-    .from('transaction_items')
-    .select('*, items(sku, name, base_unit), transactions(reference_no, transaction_date, type, notes, receipt_url, partners(name))')
+  if (!canViewPrices()) return showToast('Anda tidak memiliki izin ekspor nilai transaksi.', 'error');
+  const { data, error } = await companyRead('transaction_items', '*, items(sku, name, base_unit), transactions(reference_no, transaction_date, type, notes, receipt_url, partners(name))')
     .order('created_at', { ascending: false });
 
   if (error) return showToast(error.message, 'error');
@@ -1167,6 +1223,8 @@ async function deletePartner(id) {
 // ==========================================
 document.getElementById('form-settings').addEventListener('submit', async (e) => {
   e.preventDefault();
+  if (!isCompanyAdmin()) return showToast('Hanya admin perusahaan yang dapat mengubah pengaturan.', 'error');
+  if (!requireCompanyId()) return;
   const payload = {
     company_name: document.getElementById('set-company').value.trim(),
     subtitle: document.getElementById('set-subtitle').value.trim(),
@@ -1446,9 +1504,7 @@ async function loadRecapData() {
   closeRecapDetail();
 
   try {
-    let query = db
-      .from('transaction_items')
-      .select('*, items(sku, name, base_unit, avg_cost), transactions!inner(id, reference_no, transaction_date, type, partner_id, partners(id, name, type))')
+    let query = companyRead('transaction_items', '*, items(sku, name, base_unit, avg_cost), transactions!inner(id, reference_no, transaction_date, type, partner_id, partners(id, name, type))')
       .in('transaction_type', ['IN', 'OUT']);
 
     if (mode === 'MONTH' && monthVal) {
@@ -1603,6 +1659,7 @@ function closeRecapDetail() {
 }
 
 function exportRecapCSV() {
+  if (!canViewPrices()) return showToast('Anda tidak memiliki izin ekspor nilai transaksi.', 'error');
   const mode = document.getElementById('recap-period-mode').value;
   const label = mode === 'MONTH' ? document.getElementById('recap-month').value : 'Semua_Periode';
   const header = ['Kategori Rekap', 'Nama Partner / Divisi', 'Jumlah Nota', 'Total Nilai / Estimasi (Rp)'];
@@ -1615,6 +1672,7 @@ function exportRecapCSV() {
 }
 
 function exportRecapDetailCSV() {
+  if (!canViewPrices()) return showToast('Anda tidak memiliki izin ekspor nilai transaksi.', 'error');
   const d = recapState.selectedDetail;
   if (!d) return;
   const header = ['Jenis', 'Partner / Divisi', 'SKU', 'Nama Barang', 'Frekuensi', 'Total Qty', 'Satuan Base', 'Total Nilai (Rp)'];
@@ -1636,9 +1694,7 @@ async function loadPriceAnalysis() {
 
   try {
     const rangeVal = document.getElementById('filter-price-range')?.value || '30';
-    let query = db
-      .from('transaction_items')
-      .select('*, items(id, sku, name, base_unit), transactions!inner(reference_no, transaction_date, type, partner_id, partners(id, name))')
+    let query = companyRead('transaction_items', '*, items(id, sku, name, base_unit), transactions!inner(reference_no, transaction_date, type, partner_id, partners(id, name))')
       .eq('transaction_type', 'IN')
       .gt('subtotal', 0)
       .gt('base_qty', 0);
@@ -1844,6 +1900,7 @@ function closePriceDetail() {
 }
 
 function exportPriceAnalysisCSV() {
+  if (!canViewPrices()) return showToast('Anda tidak memiliki izin ekspor nilai transaksi.', 'error');
   if (priceAnalysisList.length === 0) return showToast('Belum ada data harga untuk diekspor.', 'error');
   const header = ['SKU', 'Nama Barang', 'Satuan Base', 'Jumlah Supplier', 'Supplier Termurah', 'Harga Termurah', 'Supplier Termahal', 'Harga Termahal', 'Selisih (Rp)', 'Selisih (%)'];
   const rows = priceAnalysisList.map(x => [
@@ -1858,6 +1915,7 @@ function exportPriceAnalysisCSV() {
 }
 
 function exportItemPurchaseHistoryCSV() {
+  if (!canViewPrices()) return showToast('Anda tidak memiliki izin ekspor nilai transaksi.', 'error');
   if (!selectedPriceItem || selectedPriceItem.history.length === 0) {
     return showToast('Pilih barang terlebih dahulu.', 'error');
   }
@@ -1871,6 +1929,7 @@ function exportItemPurchaseHistoryCSV() {
 }
 
 function exportAllPurchasesByItemCSV() {
+  if (!canViewPrices()) return showToast('Anda tidak memiliki izin ekspor nilai transaksi.', 'error');
   if (priceAnalysisList.length === 0) {
     return showToast('Belum ada data pembelian pada rentang waktu ini.', 'error');
   }
@@ -2061,9 +2120,7 @@ async function loadProfitAnalysis() {
   document.getElementById('profit-by-partner-body').innerHTML = '<tr><td colspan="4" class="p-4 text-center font-mono text-swiss-muted">Menghitung laba...</td></tr>';
 
   try {
-    let query = db
-      .from('transaction_items')
-      .select('*, items(sku, name, base_unit, avg_cost), transactions!inner(id, transaction_date, partner_id, partners(id, name))')
+    let query = companyRead('transaction_items', '*, items(sku, name, base_unit, avg_cost), transactions!inner(id, transaction_date, partner_id, partners(id, name))')
       .eq('transaction_type', 'OUT')
       .gt('subtotal', 0);
 
@@ -2173,6 +2230,7 @@ async function loadProfitAnalysis() {
 }
 
 function exportProfitCSV() {
+  if (!canViewPrices()) return showToast('Anda tidak memiliki izin ekspor nilai transaksi.', 'error');
   if (profitState.byItem.length === 0) return showToast('Tidak ada data laba untuk diekspor.', 'error');
   const mode = document.getElementById('profit-period-mode').value;
   const label = mode === 'MONTH' ? document.getElementById('profit-month').value : 'Semua_Periode';
@@ -2338,8 +2396,8 @@ function updateSOKPIs() {
   if (elDiff) elDiff.textContent = diffCount;
   const elVal = document.getElementById('so-kpi-val');
   if (elVal) {
-    elVal.textContent = (netVal > 0 ? '+' : netVal < 0 ? '-' : '') + formatRupiah(Math.abs(netVal));
-    elVal.className = `text-lg md:text-xl font-extrabold font-mono mt-1 truncate ${netVal < 0 ? 'text-swiss-red' : ''}`;
+    elVal.textContent = canViewPrices() ? (netVal > 0 ? '+' : netVal < 0 ? '-' : '') + formatRupiah(Math.abs(netVal)) : '-';
+    elVal.className = `text-lg md:text-xl font-extrabold font-mono mt-1 truncate ${canViewPrices() && netVal < 0 ? 'text-swiss-red' : ''}`;
   }
 }
 
@@ -2430,7 +2488,7 @@ function renderSOTable() {
         </td>
         <td class="p-3 text-right font-mono ${diffClass}">${diffLabel} ${diff !== null ? escapeHtml(item.base_unit) : ''}</td>
         <td class="p-3 text-right font-mono ${diffClass}">
-          ${diff !== null && diff !== 0 ? `${diffVal > 0 ? '+' : '-'}${formatRupiah(Math.abs(diffVal))}` : '-'}
+          ${canViewPrices() && diff !== null && diff !== 0 ? `${diffVal > 0 ? '+' : '-'}${formatRupiah(Math.abs(diffVal))}` : '-'}
         </td>
         <td class="p-2.5">
           <input type="text" value="${escapeHtml(entry.note || '')}"
@@ -2540,6 +2598,7 @@ function handleSOExcelUpload(event) {
 }
 
 function exportSOReconcileCSV() {
+  if (!canViewPrices()) return showToast('Anda tidak memiliki izin ekspor nilai transaksi.', 'error');
   const rows = [];
   state.items.forEach(item => {
     const entry = soDraft.counts[item.id];
@@ -2560,6 +2619,8 @@ function exportSOReconcileCSV() {
 }
 
 async function finalizeStockOpname() {
+  const companyId = requireCompanyId();
+  if (!companyId) return;
   const adjustments = [];
   state.items.forEach(item => {
     const entry = soDraft.counts[item.id];
@@ -2597,36 +2658,16 @@ async function finalizeStockOpname() {
     const notes = (document.getElementById('so-notes').value || '').trim() || 'Penyesuaian Hasil Stock Opname';
     const refNo = generateRefNo('ADJUSTMENT').replace('ADJ-', 'SO-');
 
-    const { data: txData, error: txErr } = await db
-      .from('transactions')
-      .insert([{
-        reference_no: refNo,
-        transaction_date: txDate,
-        type: 'ADJUSTMENT',
-        partner_id: null,
-        notes,
-        created_by: state.user.id
-      }])
-      .select()
-      .single();
-
-    if (txErr) throw txErr;
-
-    const detailRows = adjustments.map(a => ({
-      transaction_id: txData.id,
-      transaction_type: 'ADJUSTMENT',
-      item_id: a.item.id,
-      input_qty: a.diff,
-      input_unit: a.item.base_unit,
-      conversion_factor: 1,
-      base_qty: a.diff,
-      unit_price: a.cost,
-      cost_price: a.cost,
-      subtotal: Math.round(Math.abs(a.diff) * a.cost)
-    }));
-
-    const { error: detErr } = await db.from('transaction_items').insert(detailRows);
-    if (detErr) throw detErr;
+    const { error } = await db.rpc('supply_create_transaction', {
+      p_company_id: companyId, p_reference_no: refNo, p_transaction_date: txDate,
+      p_type: 'ADJUSTMENT', p_partner_id: null, p_notes: notes, p_receipt_url: null,
+      p_payment_status: null, p_due_date: null, p_shipping_cost: 0, p_shipping_note: null,
+      p_items: adjustments.map(a => ({
+        item_id: a.item.id, input_qty: a.diff, input_unit: a.item.base_unit,
+        conversion_factor: 1, subtotal: Math.round(Math.abs(a.diff) * a.cost)
+      }))
+    });
+    if (error) throw error;
 
     localStorage.removeItem(SO_STORAGE_KEY);
     soDraft = { mode: 'BLIND', date: getLocalDateString(), notes: '', counts: {} };
@@ -3095,7 +3136,7 @@ function userCanAccessTab(tabId) {
   const p = state.profile;
   if (!p) return false;
   if (p.is_super_admin) return true;
-  if (!p.can_view_prices && (tabId === 'prices' || tabId === 'pricing')) return false;
+  if (!canViewPrices() && (tabId === 'prices' || tabId === 'pricing')) return false;
   return Array.isArray(p.allowed_tabs) && p.allowed_tabs.includes(tabId);
 }
 
@@ -3103,11 +3144,8 @@ function applyUserPermissions() {
   const p = state.profile;
   if (!p) return;
 
-  const canViewPrices = p.is_super_admin || p.can_view_prices;
-  const canDeleteTx = p.is_super_admin || p.can_delete_tx;
-
-  document.body.classList.toggle('hide-prices', !canViewPrices);
-  document.body.classList.toggle('no-delete-tx', !canDeleteTx);
+  document.body.classList.toggle('hide-prices', !canViewPrices());
+  document.body.classList.toggle('no-delete-tx', !canDeleteTransaction());
 
   // Sembunyikan menu sidebar yang tidak diizinkan
   document.querySelectorAll('.nav-btn[data-tab]').forEach(btn => {
@@ -3120,17 +3158,6 @@ function applyUserPermissions() {
   if (adminSec) {
     adminSec.classList.toggle('hidden', !p.is_super_admin);
     if (p.is_super_admin) loadUserManagement();
-  }
-
-  // Jika tidak boleh lihat harga, bersihkan nilai harga di memori browser
-  if (!canViewPrices) {
-    (state.items || []).forEach(i => {
-      i.avg_cost = 0;
-      i.selling_price = 0;
-      i.box_selling_price = 0;
-    });
-    const kpiVal = document.getElementById('kpi-stock-value');
-    if (kpiVal) kpiVal.textContent = 'Terkunci';
   }
 
   // Pindahkan ke tab pertama yang diizinkan jika dashboard tidak diizinkan
@@ -3527,32 +3554,19 @@ const observer = new MutationObserver(() => {
 // 16. PELACAKAN PIUTANG & CICILAN CUSTOMER
 // ==========================================
 let arCache = [];
+let arSummary = {};
+let arRequest = 0;
+let arModalRequest = 0;
+let arOffset = 0;
+const AR_PAGE_SIZE = 200;
 let arCurrentTxId = null;
 
 function arCanAccess() {
-  return Boolean(state.profile && (state.profile.is_super_admin || state.profile.can_view_prices));
+  return canViewPrices();
 }
 
 function arFmtRp(val) {
-  return 'Rp ' + Math.round(Number(val || 0)).toLocaleString('id-ID');
-}
-
-function arCalcTotal(tx) {
-  if (tx.total_amount != null && Number(tx.total_amount) > 0) return Number(tx.total_amount);
-  const items = tx.transaction_items || [];
-  return items.reduce((sum, it) => {
-    const qty = Number(it.quantity ?? it.qty ?? 0);
-    const price = Number(it.unit_price ?? it.price ?? 0);
-    const sub = it.subtotal ?? it.total_price ?? (qty * price);
-    return sum + (Number(sub) || 0);
-  }, 0);
-}
-
-function arCalcPaid(tx, total) {
-  const pays = tx.transaction_payments || [];
-  const sumPays = pays.reduce((s, p) => s + Number(p.amount || 0), 0);
-  if (tx.payment_status === 'PAID') return Math.max(sumPays, Number(tx.paid_amount || 0), total);
-  return sumPays > 0 ? sumPays : Number(tx.paid_amount || 0);
+  return formatRupiah(val);
 }
 
 function arGetRef(tx) {
@@ -3567,6 +3581,18 @@ function arGetCustomer(tx) {
 }
 
 // 1) Sisipkan pilihan Status Pembayaran & Jatuh Tempo saat memilih STOK KELUAR
+function setPaymentFields(tx = {}) {
+  const status = document.getElementById('tx-ar-status');
+  if (!status) return;
+  const partial = tx.payment_status === 'PARTIAL';
+  status.disabled = partial;
+  status.value = partial ? 'PARTIAL' : tx.payment_status === 'PAID' ? 'PAID' : 'UNPAID';
+  document.getElementById('tx-ar-partial').textContent = partial
+    ? `PARTIAL • Cicilan tercatat ${formatRupiah(tx.paid_amount)}. Status otomatis mengikuti riwayat pembayaran.`
+    : '';
+  document.getElementById('tx-ar-due-date').value = tx.due_date?.substring(0, 10) || '';
+}
+
 function toggleARFormBox() {
   const box = document.getElementById('tx-ar-box');
   const typeSelect = document.getElementById('tx-type');
@@ -3597,7 +3623,9 @@ function injectARFormControls() {
       <select id="tx-ar-status" class="swiss-input text-xs font-semibold">
         <option value="UNPAID">PIUTANG (Belum Lunas / Tempo)</option>
         <option value="PAID">LUNAS (Tunai / Transfer Langsung)</option>
+        <option value="PARTIAL" disabled hidden>PARTIAL (Sebagian)</option>
       </select>
+      <p id="tx-ar-partial" class="mt-1 text-xs text-amber-800" role="status"></p>
     </div>
     <div>
       <label class="block font-mono text-[10px] uppercase mb-1 text-swiss-muted">Jatuh Tempo (Opsional)</label>
@@ -3620,80 +3648,50 @@ function injectARFormControls() {
   toggleARFormBox();
 }
 
-// 2) Otomatis sisipkan status piutang saat menyimpan transaksi STOK KELUAR
-(function hookARInsert() {
-  if (typeof db === 'undefined' || !db || db.__arHooked) return;
-  db.__arHooked = true;
-  const _origFrom = db.from.bind(db);
-  db.from = function (table) {
-    const builder = _origFrom(table);
-    if (table === 'transactions') {
-      const _origInsert = builder.insert.bind(builder);
-      builder.insert = function (values, options) {
-        const statusEl = document.getElementById('tx-ar-status');
-        const dueEl = document.getElementById('tx-ar-due-date');
-        const cartTotal = Array.from(document.querySelectorAll('.cart-subtotal'))
-          .reduce((s, el) => s + (Number(el.value) || 0), 0);
-
-        const applyRow = (r) => {
-          if (r && r.type === 'OUT') {
-            const st = statusEl ? statusEl.value : 'UNPAID';
-            const total = Number(r.total_amount || cartTotal || 0);
-            return {
-              ...r,
-              payment_status: st,
-              paid_amount: st === 'PAID' ? total : 0,
-              due_date: (st === 'UNPAID' && dueEl && dueEl.value) ? dueEl.value : null
-            };
-          }
-          return r;
-        };
-        const patched = Array.isArray(values) ? values.map(applyRow) : applyRow(values);
-        const res = _origInsert(patched, options);
-        setTimeout(() => { if (arCanAccess()) loadARData(); }, 900);
-        return res;
-      };
-    }
-    return builder;
+function arRow(tx) {
+  const total = Number(tx.total_amount ?? tx.grand_total ?? tx.total ?? 0);
+  const paid = Number(tx.paid_amount ?? tx.total_paid ?? tx.paid ?? 0);
+  const remaining = Math.max(0, Number(tx.remaining_amount ?? tx.remaining ?? tx.balance ?? total - paid));
+  return {
+    ...tx, id: tx.id ?? tx.transaction_id,
+    _ref: arGetRef(tx), _customer: tx.customer_name || arGetCustomer(tx),
+    _total: total, _paid: paid, _remaining: remaining,
+    _status: tx.payment_status || tx.status || (remaining <= 0 ? 'PAID' : paid > 0 ? 'PARTIAL' : 'UNPAID')
   };
-})();
+}
 
-// 3) Muat data Piutang & Cicilan dari Supabase
-async function loadARData() {
-  if (!arCanAccess()) return;
-  const { data, error } = await db
-    .from('transactions')
-    .select('*, partners(*), transaction_items(*), transaction_payments(*)')
-    .eq('type', 'OUT')
-    .order('transaction_date', { ascending: false });
-
-  if (error) {
-    console.warn('AR Load Error:', error.message);
-    return;
-  }
-
-  arCache = (data || []).map(tx => {
-    const total = arCalcTotal(tx);
-    const paid = arCalcPaid(tx, total);
-    const remaining = Math.max(0, total - paid);
-    let status = tx.payment_status || 'PAID';
-    if (remaining <= 0 && total > 0) status = 'PAID';
-    else if (paid > 0 && remaining > 0) status = 'PARTIAL';
-    else if (remaining > 0) status = 'UNPAID';
-
-    return {
-      ...tx,
-      _ref: arGetRef(tx),
-      _customer: arGetCustomer(tx),
-      _total: total,
-      _paid: paid,
-      _remaining: remaining,
-      _status: status
-    };
+async function getARPage(companyId, offset) {
+  const { data, error } = await db.rpc('supply_get_ar_summary', {
+    p_company_id: companyId, p_status: 'ALL', p_date_from: null, p_date_to: null,
+    p_limit: AR_PAGE_SIZE, p_offset: offset
   });
+  if (error) throw error;
+  if (!data?.summary || !Array.isArray(data.rows)) throw new Error('Format ringkasan piutang tidak sesuai.');
+  return data;
+}
 
-  renderARKpiCard();
-  renderARPanel();
+async function loadARData(offset = 0) {
+  if (!arCanAccess()) return false;
+  const companyId = requireCompanyId();
+  if (!companyId) return false;
+  const request = ++arRequest;
+  try {
+    const data = await getARPage(companyId, offset);
+    if (request !== arRequest || companyId !== getActiveCompanyId()) return false;
+    if (offset && !data.rows.length) {
+      showToast('Tidak ada nota lagi.');
+      return false;
+    }
+    arOffset = offset;
+    arSummary = data.summary;
+    arCache = data.rows.map(arRow);
+    renderARKpiCard();
+    renderARPanel();
+    return true;
+  } catch (err) {
+    if (request === arRequest) showToast('Gagal memuat piutang: ' + err.message, 'error');
+    return false;
+  }
 }
 
 // 4) Kartu KPI Piutang di Dashboard
@@ -3718,13 +3716,15 @@ function renderARKpiCard() {
     kpiGrid.appendChild(card);
   }
 
-  const openList = arCache.filter(x => x._remaining > 0);
-  const totalPiutang = openList.reduce((s, x) => s + x._remaining, 0);
+  const totalPiutang = arSummary.total_remaining ?? arSummary.total_outstanding ??
+    arSummary.outstanding_amount ?? arSummary.open_amount ?? arSummary.total_piutang ?? arSummary.remaining_amount ?? arSummary.outstanding;
+  const openCount = arSummary.open_count ?? arSummary.outstanding_count ?? arSummary.active_count ??
+    (arSummary.unpaid_count == null ? null : Number(arSummary.unpaid_count) + Number(arSummary.partial_count || 0));
 
   card.innerHTML = `
     <p class="font-mono text-[10px] uppercase tracking-wider text-swiss-red font-semibold">Piutang Belum Lunas</p>
-    <p class="text-2xl font-extrabold font-mono mt-1 text-swiss-red">${arFmtRp(totalPiutang)}</p>
-    <p class="font-mono text-[10px] text-swiss-muted mt-1">${openList.length} nota aktif • Klik kelola →</p>
+    <p class="text-2xl font-extrabold font-mono mt-1 text-swiss-red">${totalPiutang == null ? "—" : arFmtRp(totalPiutang)}</p>
+    <p class="font-mono text-[10px] text-swiss-muted mt-1">${openCount == null ? '—' : Number(openCount)} nota aktif • Klik kelola →</p>
   `;
 }
 
@@ -3757,6 +3757,11 @@ function ensureARPanelDOM() {
       </div>
     </div>
 
+    <div id="ar-pages" class="flex gap-3 items-center text-xs">
+      <button type="button" id="ar-prev" class="underline disabled:opacity-40" onclick="loadARData(arOffset - AR_PAGE_SIZE)">Sebelumnya</button>
+      <span id="ar-page-label"></span>
+      <button type="button" id="ar-next" class="underline disabled:opacity-40" onclick="loadARData(arOffset + AR_PAGE_SIZE)">Berikutnya</button>
+    </div>
     <div id="ar-customer-chips" class="flex flex-wrap gap-2"></div>
 
     <div class="overflow-x-auto">
@@ -3789,14 +3794,23 @@ function ensureARPanelDOM() {
 function renderARPanel() {
   if (!arCanAccess()) return;
   ensureARPanelDOM();
+  const pages = document.getElementById('ar-pages');
+  if (pages) {
+    pages.classList.toggle('hidden', !arOffset && arCache.length < AR_PAGE_SIZE);
+    document.getElementById('ar-prev').disabled = arOffset === 0;
+    document.getElementById('ar-next').disabled = arCache.length < AR_PAGE_SIZE;
+    document.getElementById('ar-page-label').textContent =
+      `Nota ${arOffset + 1}–${arOffset + arCache.length} • Filter dan rekap instansi berlaku di halaman ini`;
+  }
 
   const statusFilter = document.getElementById('ar-filter-status')?.value || 'OPEN';
   const custSelect = document.getElementById('ar-filter-customer');
-  const currentCust = custSelect?.value || '';
+  let currentCust = custSelect?.value || '';
 
   // Isi opsi dropdown instansi
   if (custSelect) {
     const names = Array.from(new Set(arCache.map(x => x._customer))).sort();
+    if (!names.includes(currentCust)) currentCust = '';
     custSelect.innerHTML = '<option value="">Semua Instansi / Customer</option>' +
       names.map(n => `<option value="${escapeHtml(n)}" ${n === currentCust ? 'selected' : ''}>${escapeHtml(n)}</option>`).join('');
   }
@@ -3810,7 +3824,7 @@ function renderARPanel() {
     });
     const entries = Object.entries(byCust).sort((a, b) => b[1] - a[1]);
     chipsEl.innerHTML = entries.length === 0
-      ? '<span class="font-mono text-[11px] text-swiss-muted">Semua nota keluar di sistem baru sudah lunas.</span>'
+      ? '<span class="font-mono text-[11px] text-swiss-muted">Tidak ada piutang terbuka di halaman ini.</span>'
       : entries.map(([name, amt]) => `
           <button type="button" onclick="selectARCustomer('${escapeHtml(name).replace(/'/g, "\\'")}')"
             class="border border-swiss-line px-2.5 py-1 rounded text-[11px] font-mono hover:border-swiss-red ${currentCust === name ? 'bg-swiss-ink text-white' : 'bg-neutral-50'}">
@@ -3895,6 +3909,10 @@ function ensureARModalDOM() {
         <button type="button" onclick="closeARModal()" class="font-mono text-sm font-bold px-2 py-1 hover:text-swiss-red">✕</button>
       </div>
 
+      <details class="text-xs">
+        <summary class="cursor-pointer">Rincian barang</summary>
+        <div id="ar-modal-items" class="max-h-32 overflow-y-auto mt-2"></div>
+      </details>
       <div id="ar-modal-summary" class="grid grid-cols-3 gap-2 text-center font-mono text-xs"></div>
 
       <div>
@@ -3938,11 +3956,29 @@ function ensureARModalDOM() {
   document.body.appendChild(el);
 }
 
-function openARModal(txId) {
-  ensureARModalDOM();
-  arCurrentTxId = txId;
+async function openARModal(txId) {
+  if (!arCanAccess()) return;
+  const companyId = requireCompanyId();
+  if (!companyId) return;
   const tx = arCache.find(x => x.id === txId);
-  if (!tx) return;
+  if (!tx) return closeARModal();
+  ensureARModalDOM();
+  closeARModal();
+  const request = ++arModalRequest;
+  const [items, payments] = await Promise.all([
+    db.from('transaction_items').select('input_qty, input_unit, subtotal, items(name)')
+      .eq('company_id', companyId).eq('transaction_id', txId),
+    db.from('transaction_payments').select('id, payment_date, amount, method, notes')
+      .eq('company_id', companyId).eq('transaction_id', txId).order('payment_date')
+  ]);
+  if (request !== arModalRequest || companyId !== getActiveCompanyId()) return;
+  if (items.error || payments.error) {
+    return showToast('Gagal memuat rincian piutang: ' + (items.error || payments.error).message, 'error');
+  }
+  arCurrentTxId = txId;
+  document.getElementById('ar-modal-items').innerHTML = (items.data || []).map(d =>
+    `<p>${escapeHtml(d.items?.name)} • ${Number(d.input_qty)} ${escapeHtml(d.input_unit)} • ${arFmtRp(d.subtotal)}</p>`
+  ).join('');
 
   document.getElementById('ar-modal-title').textContent = `${tx._ref} — ${tx._customer}`;
   document.getElementById('ar-modal-summary').innerHTML = `
@@ -3960,8 +3996,8 @@ function openARModal(txId) {
     </div>
   `;
 
-  const canDel = state.profile?.is_super_admin || state.profile?.can_delete_tx;
-  const pays = [...(tx.transaction_payments || [])].sort((a, b) => (a.payment_date || '').localeCompare(b.payment_date || ''));
+  const canDel = canDeleteTransaction();
+  const pays = payments.data || [];
   const histEl = document.getElementById('ar-modal-history');
 
   if (pays.length === 0) {
@@ -3996,40 +4032,33 @@ function openARModal(txId) {
 }
 
 function closeARModal() {
+  arModalRequest++;
   document.getElementById('modal-ar-payment')?.classList.add('hidden');
   arCurrentTxId = null;
 }
 
-async function syncTransactionARStatus(txId) {
-  const tx = arCache.find(x => x.id === txId);
-  const total = tx ? tx._total : 0;
-
-  const { data: pays } = await db
-    .from('transaction_payments')
-    .select('amount')
-    .eq('transaction_id', txId);
-
-  const paidSum = (pays || []).reduce((s, p) => s + Number(p.amount || 0), 0);
-  let newStatus = 'UNPAID';
-  if (total > 0 && paidSum >= total) newStatus = 'PAID';
-  else if (paidSum > 0) newStatus = 'PARTIAL';
-
-  await db
-    .from('transactions')
-    .update({ paid_amount: paidSum, payment_status: newStatus })
-    .eq('id', txId);
+async function refreshARPayment(txId) {
+  const active = arCurrentTxId === txId;
+  if (active) closeARModal();
+  const request = arModalRequest;
+  if (await loadARData(arOffset) && active && request === arModalRequest) {
+    await openARModal(txId);
+  }
 }
 
 async function saveARPayment(e) {
   e.preventDefault();
-  if (!arCurrentTxId) return;
-  const tx = arCache.find(x => x.id === arCurrentTxId);
+  if (!arCanAccess() || !arCurrentTxId) return;
+  const companyId = requireCompanyId();
+  if (!companyId) return;
+  const txId = arCurrentTxId;
+  const tx = arCache.find(x => x.id === txId);
   const amount = Number(document.getElementById('ar-pay-amount').value || 0);
   const payDate = document.getElementById('ar-pay-date').value;
   const method = document.getElementById('ar-pay-method').value;
   const notes = document.getElementById('ar-pay-notes').value.trim();
 
-  if (amount <= 0) return showToast('Nominal pembayaran harus lebih dari 0.', 'error');
+  if (!Number.isFinite(amount) || amount <= 0) return showToast('Nominal pembayaran harus lebih dari 0.', 'error');
   if (tx && amount > tx._remaining + 1) {
     if (!confirm(`Nominal (${arFmtRp(amount)}) melebihi sisa piutang (${arFmtRp(tx._remaining)}). Tetap simpan?`)) return;
   }
@@ -4039,19 +4068,12 @@ async function saveARPayment(e) {
   btn.textContent = 'Menyimpan...';
 
   try {
-    const { error } = await db.from('transaction_payments').insert({
-      transaction_id: arCurrentTxId,
-      payment_date: payDate,
-      amount,
-      method,
-      notes,
-      created_by: state.user?.id || null
+    const { error } = await db.rpc('supply_record_ar_payment', {
+      p_company_id: companyId, p_transaction_id: txId, p_payment_date: payDate,
+      p_amount: amount, p_method: method, p_notes: notes
     });
     if (error) throw error;
-
-    await syncTransactionARStatus(arCurrentTxId);
-    await loadARData();
-    openARModal(arCurrentTxId);
+    await refreshARPayment(txId);
     showToast('Pembayaran berhasil dicatat!');
   } catch (err) {
     showToast('Gagal menyimpan pembayaran: ' + err.message, 'error');
@@ -4062,18 +4084,34 @@ async function saveARPayment(e) {
 }
 
 async function deleteARPayment(paymentId) {
+  if (!arCanAccess() || !canDeleteTransaction()) return showToast('Anda tidak boleh menghapus pembayaran.', 'error');
+  const companyId = requireCompanyId();
+  if (!companyId || !arCurrentTxId) return;
   if (!confirm('Hapus catatan pembayaran ini? Saldo piutang akan dikembalikan.')) return;
-  const { error } = await db.from('transaction_payments').delete().eq('id', paymentId);
+  const txId = arCurrentTxId;
+  const { error } = await db.rpc('supply_delete_ar_payment', {
+    p_company_id: companyId, p_payment_id: paymentId
+  });
   if (error) return showToast('Gagal menghapus: ' + error.message, 'error');
-
-  await syncTransactionARStatus(arCurrentTxId);
-  await loadARData();
-  openARModal(arCurrentTxId);
+  await refreshARPayment(txId);
   showToast('Catatan pembayaran dihapus.');
 }
 
-function exportARCSV() {
-  const openRows = arCache.filter(x => x._remaining > 0);
+async function exportARCSV() {
+  if (!canViewPrices()) return showToast('Anda tidak memiliki izin ekspor nilai transaksi.', 'error');
+  const companyId = requireCompanyId();
+  if (!companyId || !arCanAccess()) return;
+  const openRows = [];
+  try {
+    for (let offset = 0; ; offset += AR_PAGE_SIZE) {
+      const rows = offset === arOffset ? arCache : (await getARPage(companyId, offset)).rows.map(arRow);
+      if (getActiveCompanyId() !== companyId) return;
+      openRows.push(...rows.filter(x => x._remaining > 0));
+      if (rows.length < AR_PAGE_SIZE) break;
+    }
+  } catch (err) {
+    return showToast('Gagal ekspor piutang: ' + err.message, 'error');
+  }
   if (openRows.length === 0) return showToast('Tidak ada piutang aktif untuk diexport.');
 
   const header = ['No Nota', 'Tanggal', 'Instansi / Customer', 'Jatuh Tempo', 'Total Nota', 'Terbayar', 'Sisa Piutang', 'Status'];
@@ -4458,6 +4496,7 @@ window._itemsRenderLimit = 50;
 
 // 1) Smart Reload: hanya tarik tabel yang relevan dengan tab yang sedang dibuka
 loadAllData = async function (forceFull = false) {
+  document.body.classList.toggle('hide-prices', !canViewPrices());
   try {
     const isTabOpen = (id) => {
       const el = document.getElementById(id);
@@ -4471,8 +4510,8 @@ loadAllData = async function (forceFull = false) {
     if (!isBoot && onTxOrSO) {
       // Hemat bandwidth: simpan/hapus transaksi hanya mengubah stok barang & daftar transaksi
       const [itemRes, txRes] = await Promise.all([
-        db.from('items').select('*, categories(name), item_units(*)').order('name'),
-        db.from('transactions').select('*, partners(name, type)').order('transaction_date', { ascending: false }).order('created_at', { ascending: false }).limit(120)
+        companyRead('items', '*, categories(name), item_units(*)').order('name'),
+        companyRead('transactions', '*, partners(name, type)').order('transaction_date', { ascending: false }).order('created_at', { ascending: false }).limit(120)
       ]);
       state.items = itemRes.data || [];
       state.transactions = txRes.data || [];
@@ -4485,8 +4524,8 @@ loadAllData = async function (forceFull = false) {
     if (!isBoot && onItems) {
       // Hemat bandwidth: tambah/edit/import barang tidak perlu menarik ulang transaksi & partner
       const [catRes, itemRes] = await Promise.all([
-        db.from('categories').select('*').order('name'),
-        db.from('items').select('*, categories(name), item_units(*)').order('name')
+        companyRead('categories', '*').order('name'),
+        companyRead('items', '*, categories(name), item_units(*)').order('name')
       ]);
       state.categories = catRes.data || [];
       state.items = itemRes.data || [];
@@ -4499,11 +4538,11 @@ loadAllData = async function (forceFull = false) {
     // Boot awal atau tab Master/Pricing/Settings: tarik lengkap (lewati app_settings jika company sudah termuat)
     const queries = [
       state.company ? Promise.resolve({ data: null }) : db.from('app_settings').select('*').eq('id', 1).single(),
-      db.from('categories').select('*').order('name'),
-      db.from('partners').select('*').order('name'),
-      db.from('items').select('*, categories(name), item_units(*)').order('name'),
-      db.from('transactions').select('*, partners(name, type)').order('transaction_date', { ascending: false }).order('created_at', { ascending: false }).limit(120),
-      db.from('partner_prices').select('*, partners(name, type), items(sku, name, base_unit, avg_cost, default_sell_price, item_units(*))').order('updated_at', { ascending: false })
+      companyRead('categories', '*').order('name'),
+      companyRead('partners', '*').order('name'),
+      companyRead('items', '*, categories(name), item_units(*)').order('name'),
+      companyRead('transactions', '*, partners(name, type)').order('transaction_date', { ascending: false }).order('created_at', { ascending: false }).limit(120),
+      companyRead('partner_prices', '*, partners(name, type), items(sku, name, base_unit, avg_cost, default_sell_price, item_units(*))').order('updated_at', { ascending: false })
     ];
 
     const [setRes, catRes, partRes, itemRes, txRes, ppRes] = await Promise.all(queries);
@@ -4550,7 +4589,7 @@ renderItemsTable = function () {
   const rowsHtml = visible.map(i => {
     const isLow = Number(i.current_stock) <= Number(i.min_stock);
     const unitsText = (i.item_units || []).map(u => {
-      const pTag = Number(u.sell_price) > 0 ? ` (${formatRupiah(u.sell_price)})` : '';
+      const pTag = canViewPrices() && Number(u.sell_price) > 0 ? ` (${formatRupiah(u.sell_price)})` : '';
       return `1 ${escapeHtml(u.unit_name)} = ${u.conversion_factor} ${escapeHtml(i.base_unit)}${pTag}`;
     }).join('<br>') || '-';
     const cost = Number(i.avg_cost) || 0;
@@ -4565,7 +4604,7 @@ renderItemsTable = function () {
         <td class="p-3">${escapeHtml(i.categories?.name || '-')}</td>
         <td class="p-3 font-mono font-bold ${isLow ? 'text-swiss-red' : ''}">${formatStockBreakdown(i)}</td>
         <td class="p-3 font-mono text-[11px] text-swiss-muted">${unitsText}</td>
-        <td class="p-3 font-mono text-[11px]">
+        <td class="price-sensitive p-3 font-mono text-[11px]">
           <div class="text-swiss-muted">HPP: ${formatRupiah(cost)}</div>
           <div class="font-bold ${isLoss ? 'text-swiss-red' : ''}">
             Jual: ${sell > 0 ? formatRupiah(sell) : '-'}
@@ -4666,34 +4705,6 @@ function injectShippingControls() {
   toggleShippingFormBox();
 }
 
-// Sisipkan otomatis shipping_cost & shipping_note saat simpan transaksi masuk/keluar
-(function hookShippingInsert() {
-  if (typeof db === 'undefined' || !db || db.__shippingHooked) return;
-  db.__shippingHooked = true;
-  const _prevFrom = db.from.bind(db);
-  db.from = function (table) {
-    const builder = _prevFrom(table);
-    if (table === 'transactions') {
-      const _prevInsert = builder.insert.bind(builder);
-      builder.insert = function (values, options) {
-        const costEl = document.getElementById('tx-shipping-cost');
-        const noteEl = document.getElementById('tx-shipping-note');
-        const applyRow = (r) => {
-          if (r && ['IN', 'OUT'].includes(r.type)) {
-            const shipCost = Math.max(0, Number(costEl?.value) || 0);
-            const shipNote = (noteEl?.value || '').trim() || (r.type === 'OUT' && shipCost > 0 ? 'GRAB' : '');
-            return { ...r, shipping_cost: shipCost, shipping_note: shipNote };
-          }
-          return r;
-        };
-        const patched = Array.isArray(values) ? values.map(applyRow) : applyRow(values);
-        return _prevInsert(patched, options);
-      };
-    }
-    return builder;
-  };
-})();
-
 function formatTanggalIndo(isoStr) {
   if (!isoStr) return '';
   const parts = String(isoStr).substring(0, 10).split('-');
@@ -4738,6 +4749,7 @@ function injectLembagaExportBtn() {
 }
 
 async function exportRekapLembagaXLSX() {
+  if (!canViewPrices()) return showToast('Anda tidak memiliki izin ekspor nilai transaksi.', 'error');
   if (typeof XLSX === 'undefined') {
     return showToast('Library Excel (XLSX) belum termuat.', 'error');
   }
@@ -4749,9 +4761,7 @@ async function exportRekapLembagaXLSX() {
     const mode = document.getElementById('recap-period-mode')?.value || 'MONTH';
     const monthVal = document.getElementById('recap-month')?.value || getLocalDateString().substring(0, 7);
 
-    let query = db
-      .from('transactions')
-      .select('*, partners(id, name, type), transaction_items(*, items(sku, name, base_unit, avg_cost)), transaction_payments(payment_date, amount)')
+    let query = companyRead('transactions', '*, partners(id, name, type), transaction_items(*, items(sku, name, base_unit, avg_cost)), transaction_payments(payment_date, amount)')
       .eq('type', 'OUT')
       .order('transaction_date', { ascending: true })
       .order('created_at', { ascending: true });
@@ -4977,6 +4987,7 @@ function injectNotaBeliExportBtn() {
 }
 
 async function exportRekapNotaBeliXLSX() {
+  if (!canViewPrices()) return showToast('Anda tidak memiliki izin ekspor nilai transaksi.', 'error');
   if (typeof XLSX === 'undefined') {
     return showToast('Library Excel (XLSX) belum termuat.', 'error');
   }
@@ -4988,9 +4999,7 @@ async function exportRekapNotaBeliXLSX() {
     const mode = document.getElementById('recap-period-mode')?.value || 'MONTH';
     const monthVal = document.getElementById('recap-month')?.value || getLocalDateString().substring(0, 7);
 
-    let query = db
-      .from('transactions')
-      .select('id, reference_no, transaction_date, created_at, partner_id, partners(name), transaction_items(input_qty, input_unit, base_qty, subtotal, items(name, base_unit))')
+    let query = companyRead('transactions', 'id, reference_no, transaction_date, created_at, partner_id, partners(name), transaction_items(input_qty, input_unit, base_qty, subtotal, items(name, base_unit))')
       .eq('type', 'IN')
       .order('transaction_date', { ascending: true })
       .order('created_at', { ascending: true });
@@ -5134,7 +5143,7 @@ if (typeof showApp === 'function') {
 // ==========================================
 window._editingTxId = null;
 window._editingTxOrig = null;
-window._editingOrigCosts = {};
+window._editingTxUpdatedAt = null;
 
 function canEditTransaction() {
   // 1. Kunci per Klien (Control Plane) — wajib aktifkan flag 'supply_edit_transaksi'
@@ -5145,11 +5154,8 @@ function canEditTransaction() {
   if (typeof supplyHasFeature === 'function' && !supplyHasFeature('supply_edit_transaksi')) {
     return false;
   }
-  const p = state.profile;
-  if (!p || p.is_active === false) return false;
-  if (p.is_super_admin === true || p.can_edit_tx === true) return true;
-  const roles = ['owner', 'admin', 'super_admin'];
-  if (roles.includes(state.companyRole) || roles.includes(p.role)) return true;
+  if (isCompanyAdmin()) return true;
+  if (state.profile?.is_active !== false && state.profile?.can_edit_tx === true) return true;
   return false;
 }
 
@@ -5188,29 +5194,31 @@ function syncAllCartSearchInputs() {
   });
 }
 
+let editRequest = 0;
+
 async function startEditTransaction(txId) {
   if (!canEditTransaction()) {
     return showToast('Anda tidak memiliki izin mengedit transaksi.', 'error');
   }
 
-  const tx = (state.transactions || []).find(t => t.id === txId);
-  if (!tx) return showToast('Data transaksi tidak ditemukan.', 'error');
-
+  const companyId = requireCompanyId();
+  if (!companyId) return;
+  const request = ++editRequest;
   showToast('Memuat rincian nota untuk diedit...');
-  const { data: details, error } = await db
-    .from('transaction_items')
-    .select('*')
-    .eq('transaction_id', txId)
-    .order('created_at', { ascending: true });
-
-  if (error) return showToast('Gagal memuat rincian nota: ' + error.message, 'error');
-
+  // Baca versi, header, dan rincian dari snapshot PostgreSQL yang sama.
+  const { data: tx, error } = await db.from('transactions')
+    .select('id, updated_at, reference_no, transaction_date, type, partner_id, notes, receipt_url, payment_status, paid_amount, due_date, shipping_cost, shipping_note, transaction_items(item_id, input_qty, input_unit, conversion_factor, base_qty, subtotal)')
+    .eq('company_id', companyId)
+    .eq('transaction_items.company_id', companyId)
+    .eq('id', txId)
+    .order('created_at', { referencedTable: 'transaction_items', ascending: true })
+    .single();
+  if (companyId !== getActiveCompanyId() || request !== editRequest) return;
+  if (error || !tx) return showToast('Gagal memuat rincian nota: ' + (error?.message || 'Nota tidak ditemukan.'), 'error');
+  const details = tx.transaction_items;
   window._editingTxId = txId;
   window._editingTxOrig = tx;
-  window._editingOrigCosts = {};
-  (details || []).forEach(d => {
-    if (Number(d.cost_price) > 0) window._editingOrigCosts[d.item_id] = Number(d.cost_price);
-  });
+  window._editingTxUpdatedAt = tx.updated_at || null;
 
   // Isi header transaksi
   document.getElementById('tx-type').value = tx.type || 'IN';
@@ -5225,10 +5233,7 @@ async function startEditTransaction(txId) {
   if (typeof injectARFormControls === 'function') injectARFormControls();
   if (typeof injectShippingControls === 'function') injectShippingControls();
 
-  const arStatusEl = document.getElementById('tx-ar-status');
-  const arDueEl = document.getElementById('tx-ar-due-date');
-  if (arStatusEl) arStatusEl.value = tx.payment_status === 'PAID' ? 'PAID' : 'UNPAID';
-  if (arDueEl) arDueEl.value = tx.due_date ? String(tx.due_date).substring(0, 10) : '';
+  setPaymentFields(tx);
 
   const shipCostEl = document.getElementById('tx-shipping-cost');
   const shipNoteEl = document.getElementById('tx-shipping-note');
@@ -5291,9 +5296,10 @@ async function startEditTransaction(txId) {
 }
 
 function cancelEditTransaction() {
+  editRequest++;
   window._editingTxId = null;
   window._editingTxOrig = null;
-  window._editingOrigCosts = {};
+  window._editingTxUpdatedAt = null;
 
   document.getElementById('tx-edit-banner')?.classList.add('hidden');
   const saveBtn = document.getElementById('btn-save-tx');
@@ -5309,128 +5315,8 @@ async function updateExistingTransaction(txId) {
     return showToast('Anda tidak memiliki izin mengedit transaksi.', 'error');
   }
 
-  const btn = document.getElementById('btn-save-tx');
-  const origTx = window._editingTxOrig || {};
-  const type = document.getElementById('tx-type').value;
-  const txDate = document.getElementById('tx-date').value;
-  const refNo = document.getElementById('tx-ref').value.trim();
-  const partnerId = document.getElementById('tx-partner').value || null;
-  const notes = document.getElementById('tx-notes').value.trim();
-  const receiptFiles = Array.from(document.getElementById('tx-receipt-file').files || []);
-
-  if (!txDate || !refNo) {
-    return showToast('Tanggal dan No. Bukti wajib diisi.', 'error');
-  }
-
-  const rows = Array.from(document.querySelectorAll('.cart-row'));
-  const itemsPayload = [];
-  for (const r of rows) {
-    const itemId = r.querySelector('select.cart-item').value;
-    const inputQty = Number(r.querySelector('.cart-qty').value);
-    const [factorStr, inputUnit] = r.querySelector('.cart-unit').value.split('|');
-    const factor = Number(factorStr) || 1;
-    const subtotal = Number(r.querySelector('.cart-subtotal').value) || 0;
-
-    if (!itemId) continue;
-    if (!inputQty || (type !== 'ADJUSTMENT' && inputQty <= 0)) {
-      return showToast('Qty harus lebih dari 0 (kecuali Stock Opname boleh negatif).', 'error');
-    }
-
-    const baseQty = inputQty * factor;
-    const unitPrice = baseQty !== 0 ? subtotal / Math.abs(baseQty) : 0;
-    const itemObj = state.items.find(i => i.id === itemId);
-    const prevCost = window._editingOrigCosts[itemId];
-    const lockedCost = type === 'OUT' ? (prevCost || Number(itemObj?.avg_cost) || 0) : unitPrice;
-
-    itemsPayload.push({
-      transaction_id: txId,
-      transaction_type: type,
-      item_id: itemId,
-      input_qty: inputQty,
-      input_unit: inputUnit,
-      conversion_factor: factor,
-      base_qty: baseQty,
-      unit_price: unitPrice,
-      cost_price: lockedCost,
-      subtotal
-    });
-  }
-
-  if (itemsPayload.length === 0) {
-    return showToast('Pilih minimal 1 barang di daftar keranjang.', 'error');
-  }
-
-  btn.disabled = true;
-
-  try {
-    // Pertahankan foto nota lama, tambahkan jika ada upload foto baru
-    const existingUrls = parseReceiptUrls(origTx.receipt_url);
-    if (receiptFiles.length > 0) {
-      for (let i = 0; i < receiptFiles.length; i++) {
-        btn.textContent = `Mengupload foto baru ${i + 1}/${receiptFiles.length}...`;
-        const suffix = `_${existingUrls.length + i + 1}`;
-        const url = await uploadReceiptToDrive(receiptFiles[i], txDate, refNo, suffix);
-        existingUrls.push(url);
-      }
-    }
-    const finalReceiptUrl = existingUrls.length > 0 ? existingUrls.join(' | ') : null;
-
-    btn.textContent = 'Menyimpan perubahan...';
-    const grandTotal = itemsPayload.reduce((s, p) => s + p.subtotal, 0);
-
-    const txUpdate = {
-      reference_no: refNo,
-      transaction_date: txDate,
-      type,
-      partner_id: partnerId,
-      receipt_url: finalReceiptUrl,
-      notes
-    };
-
-    if (type === 'IN' || type === 'OUT') {
-      const shipCost = Math.max(0, Number(document.getElementById('tx-shipping-cost')?.value) || 0);
-      const shipNote = (document.getElementById('tx-shipping-note')?.value || '').trim() || (type === 'OUT' && shipCost > 0 ? 'GRAB' : '');
-      txUpdate.shipping_cost = shipCost;
-      txUpdate.shipping_note = shipNote;
-    }
-
-    if (type === 'OUT') {
-      const arStatusEl = document.getElementById('tx-ar-status');
-      const arDueEl = document.getElementById('tx-ar-due-date');
-      if (arStatusEl) {
-        const st = arStatusEl.value;
-        txUpdate.payment_status = st;
-        txUpdate.due_date = (st === 'UNPAID' && arDueEl?.value) ? arDueEl.value : null;
-        if (st === 'PAID') txUpdate.paid_amount = grandTotal;
-      }
-    }
-
-    // 1. Update header transaksi (foto nota & cicilan piutang tetap terjaga)
-    const { error: txErr } = await db.from('transactions').update(txUpdate).eq('id', txId);
-    if (txErr) throw txErr;
-
-    // 2. Hapus rincian lama (trigger otomatis mengembalikan stok & HPP)
-    const { error: delErr } = await db.from('transaction_items').delete().eq('transaction_id', txId);
-    if (delErr) throw delErr;
-
-    // 3. Simpan rincian baru (trigger otomatis menghitung ulang stok & HPP)
-    const { error: insErr } = await db.from('transaction_items').insert(itemsPayload);
-    if (insErr) throw insErr;
-
-    invalidatePartnerPrices(origTx.partner_id, partnerId);
-    showToast(`Perubahan nota ${refNo} berhasil disimpan!`);
-    cancelEditTransaction();
-    await loadAllData();
-    if (typeof loadARData === 'function' && typeof arCanAccess === 'function' && arCanAccess()) {
-      await loadARData();
-    }
-  } catch (err) {
-    showToast('Gagal menyimpan perubahan: ' + err.message, 'error');
-  } finally {
-    btn.disabled = false;
-    if (!window._editingTxId) btn.textContent = 'Simpan Transaksi';
-    else btn.textContent = 'Simpan Perubahan Nota';
-  }
+  if (!txId || window._editingTxId !== txId) return;
+  return submitTransaction(txId);
 }
 
 // Sisipkan tombol "Edit" di sebelah "Detail / Cetak" pada tabel Riwayat Transaksi
@@ -5458,24 +5344,6 @@ if (typeof renderTransactionsTable === 'function') {
 
       detailBtn.parentNode.insertBefore(editBtn, detailBtn);
     });
-  };
-}
-
-// Arahkan tombol Simpan Transaksi ke fungsi update jika sedang dalam Mode Edit
-if (typeof saveTransaction === 'function') {
-  const _origSaveTransactionEdit = saveTransaction;
-  saveTransaction = async function () {
-    const unresolved = Array.from(document.querySelectorAll('#cart-rows .cart-row')).some(row =>
-      row.dataset.ocrUnmatched === '1' ||
-      (row.querySelector('.ocr-note') && !row.querySelector('.cart-item').value)
-    );
-    if (unresolved) {
-      return showToast('Pilih barang atau hapus baris kuning hasil scan sebelum menyimpan.', 'error');
-    }
-    if (window._editingTxId) {
-      return updateExistingTransaction(window._editingTxId);
-    }
-    return _origSaveTransactionEdit();
   };
 }
 
@@ -5521,6 +5389,7 @@ window.applyRefSellPrice = function (priceVal) {
 };
 
 async function loadItemSellPriceHistory(itemId) {
+  if (!canViewPrices()) return;
   const box = ensureItemPriceRefBox();
   if (!box) return;
 
@@ -5538,9 +5407,7 @@ async function loadItemSellPriceHistory(itemId) {
   `;
 
   try {
-    const { data, error } = await db
-      .from('transaction_items')
-      .select('input_qty, input_unit, conversion_factor, base_qty, unit_price, subtotal, created_at, transactions!inner(reference_no, transaction_date, type, partners(name))')
+    const { data, error } = await companyRead('transaction_items', 'input_qty, input_unit, conversion_factor, base_qty, unit_price, subtotal, created_at, transactions!inner(reference_no, transaction_date, type, partners(name))')
       .eq('item_id', itemId)
       .eq('transactions.type', 'OUT')
       .order('created_at', { ascending: false })
@@ -5671,9 +5538,7 @@ function loadPartnerLastPrices(partnerId, forceRefresh = false) {
 
 async function fetchPartnerPrices(partnerId) {
   try {
-    const { data, error } = await db
-      .from('transaction_items')
-      .select('item_id, unit_price, base_qty, subtotal, created_at, transactions!inner(partner_id, type, transaction_date, reference_no)')
+    const { data, error } = await companyRead('transaction_items', 'item_id, unit_price, base_qty, subtotal, created_at, transactions!inner(partner_id, type, transaction_date, reference_no)')
       .eq('transactions.partner_id', partnerId)
       .eq('transactions.type', 'OUT')
       .order('created_at', { ascending: false })
@@ -5809,9 +5674,7 @@ async function copyInTransaction(txId) {
   showToast(`Menyalin barang dari ${tx.reference_no}...`);
 
   // Hemat egress: ambil kolom rincian yang diperlukan saja
-  const { data: details, error } = await db
-    .from('transaction_items')
-    .select('item_id, input_qty, input_unit, conversion_factor, base_qty')
+  const { data: details, error } = await companyRead('transaction_items', 'item_id, input_qty, input_unit, conversion_factor, base_qty')
     .eq('transaction_id', txId)
     .order('created_at', { ascending: true });
 
@@ -5827,10 +5690,6 @@ async function copyInTransaction(txId) {
     resetCart();
     container.replaceChildren();
     document.getElementById('tx-date').value = getLocalDateString();
-    const status = document.getElementById('tx-ar-status');
-    const due = document.getElementById('tx-ar-due-date');
-    if (status) status.value = 'UNPAID';
-    if (due) due.value = '';
     typeEl.value = 'OUT';
     typeEl.dispatchEvent(new Event('change', { bubbles: true }));
   } else if (container) {
