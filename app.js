@@ -420,6 +420,34 @@ function resetCart() {
   recalcGrandTotal();
 }
 
+function cartItemOptions() {
+  return '<option value="">-- Pilih Barang --</option>' +
+    state.items.map(i => `<option value="${escapeHtml(i.id)}">[${escapeHtml(i.sku)}] ${escapeHtml(i.name)} (Stok: ${escapeHtml(i.current_stock)} ${escapeHtml(i.base_unit)})</option>`).join('');
+}
+
+function markMissingItem(row) {
+  if (row.dataset.missingItem === '1') return;
+  row.dataset.missingItem = '1';
+  const warning = document.createElement('p');
+  warning.className = 'missing-item-warning mt-1 text-xs font-semibold text-red-700';
+  warning.textContent = 'Barang tidak ditemukan di Master Barang. Pilih barang pengganti atau hapus baris ini.';
+  row.firstElementChild.appendChild(warning);
+}
+
+function setItemsAndRefreshCart(itemRes) {
+  if (itemRes.error) throw itemRes.error;
+  state.items = itemRes.data || [];
+  const options = cartItemOptions();
+  for (const row of document.querySelectorAll('#cart-rows .cart-row')) {
+    const select = row.querySelector('.cart-item');
+    const selectedId = select.value;
+    // Jangan picu change karena dapat menimpa satuan dan harga draft.
+    select.innerHTML = options;
+    select.value = selectedId;
+    if (selectedId && !select.value) markMissingItem(row);
+  }
+}
+
 function addCartRow() {
   const container = document.getElementById('cart-rows');
   const rowId = 'row-' + Date.now() + '-' + Math.floor(Math.random() * 1000);
@@ -427,13 +455,10 @@ function addCartRow() {
   div.id = rowId;
   div.className = 'cart-row grid grid-cols-1 md:grid-cols-12 gap-2 p-3 border border-swiss-line bg-neutral-50 items-end';
 
-  const itemOptions = '<option value="">-- Pilih Barang --</option>' +
-    state.items.map(i => `<option value="${escapeHtml(i.id)}">[${escapeHtml(i.sku)}] ${escapeHtml(i.name)} (Stok: ${escapeHtml(i.current_stock)} ${escapeHtml(i.base_unit)})</option>`).join('');
-
   div.innerHTML = `
     <div class="md:col-span-4">
       <label class="block font-mono text-[10px] uppercase text-swiss-muted mb-1">Barang</label>
-      <select class="cart-item swiss-input text-xs" onchange="onCartItemChange('${rowId}')">${itemOptions}</select>
+      <select class="cart-item swiss-input text-xs" onchange="onCartItemChange('${rowId}')">${cartItemOptions()}</select>
     </div>
     <div class="md:col-span-2">
       <label class="block font-mono text-[10px] uppercase text-swiss-muted mb-1">Qty</label>
@@ -460,7 +485,8 @@ function addCartRow() {
 function removeCartRow(rowId) {
   const rows = document.querySelectorAll('.cart-row');
   if (rows.length <= 1) {
-    if (!document.getElementById(rowId)?.dataset.ocrFile) return;
+    const row = document.getElementById(rowId);
+    if (!row?.dataset.ocrFile && !row?.dataset.missingItem) return;
     addCartRow();
   }
   document.getElementById(rowId)?.remove();
@@ -479,9 +505,12 @@ function onCartItemChange(rowId) {
   const item = state.items.find(i => i.id === itemId);
 
   if (!item) {
+    if (row.dataset.editDetail === '1') markMissingItem(row);
     unitSelect.innerHTML = '<option value="1|PCS">PCS</option>';
     return;
   }
+  delete row.dataset.missingItem;
+  row.querySelector('.missing-item-warning')?.remove();
 
   let opts = `<option value="1|${escapeHtml(item.base_unit)}">${escapeHtml(item.base_unit)} (x1)</option>`;
   (item.item_units || []).forEach(u => {
@@ -596,17 +625,25 @@ async function uploadReceiptToDrive(file, dateStr, refNo, indexSuffix = '') {
 }
 
 async function saveTransaction() {
-  const unresolved = Array.from(document.querySelectorAll('#cart-rows .cart-row')).some(row =>
+  return window._editingTxId ? updateExistingTransaction(window._editingTxId) : submitTransaction(null);
+}
+
+async function submitTransaction(txId) {
+  const rows = Array.from(document.querySelectorAll('#cart-rows .cart-row'));
+  if (rows.some(row => row.dataset.missingItem === '1')) {
+    return showToast('Barang tidak ditemukan. Pilih barang pengganti atau hapus baris bertanda merah sebelum menyimpan.', 'error');
+  }
+  const unresolved = rows.some(row =>
     row.dataset.ocrUnmatched === '1' ||
     (row.querySelector('.ocr-note') && !row.querySelector('.cart-item').value)
   );
   if (unresolved) {
     return showToast('Pilih barang atau hapus baris kuning hasil scan sebelum menyimpan.', 'error');
   }
-  return window._editingTxId ? updateExistingTransaction(window._editingTxId) : submitTransaction(null);
-}
+  if (rows.some(row => row.dataset.ocrUnitUnmatched === '1')) {
+    return showToast('Periksa dan konfirmasi satuan pada baris bertanda kuning hasil scan sebelum menyimpan.', 'error');
+  }
 
-async function submitTransaction(txId) {
   const companyId = requireCompanyId();
   if (!companyId) return;
   const original = txId ? window._editingTxOrig : null;
@@ -623,7 +660,6 @@ async function submitTransaction(txId) {
     return showToast('Tanggal dan No. Bukti wajib diisi.', 'error');
   }
 
-  const rows = Array.from(document.querySelectorAll('.cart-row'));
   const itemsPayload = [];
   for (const r of rows) {
     const itemId = r.querySelector('.cart-item').value;
@@ -3411,6 +3447,8 @@ if (typeof buildCommandList === 'function') {
 
   function chooseOption(opt) {
     if (!activeSelect || !activeInput || !opt) return;
+    // Memilih ulang barang yang sama tidak boleh mereset satuan hasil scan.
+    if (activeSelect.classList.contains('cart-item') && activeSelect.value === opt.value) return closeMenu();
     activeSelect.value = opt.value;
     activeInput.value = opt.textContent.trim();
     activeSelect.dispatchEvent(new Event('change', { bubbles: true }));
@@ -3547,7 +3585,8 @@ if (typeof buildCommandList === 'function') {
       if (!main.contains(sel)) continue;
       if (sel.dataset.searchableInit === '1') {
         const input = sel.parentElement.querySelector('.ss-input');
-        if (input && input !== activeInput) syncInputFromSelect(sel, input);
+        if (sel === activeSelect && sel.classList.contains('cart-item')) renderMenu(activeInput.value);
+        else if (input && input !== activeInput) syncInputFromSelect(sel, input);
       } else {
         enhanceIfNeeded(sel);
       }
@@ -4525,7 +4564,7 @@ async function loadAllData(forceFull = false) {
         companyRead('items', '*, categories(name), item_units(*)').order('name'),
         companyRead('transactions', '*, partners(name, type)').order('transaction_date', { ascending: false }).order('created_at', { ascending: false }).limit(120)
       ]);
-      state.items = itemRes.data || [];
+      setItemsAndRefreshCart(itemRes);
       state.transactions = txRes.data || [];
       renderDashboard();
       renderItemsTable();
@@ -4540,7 +4579,7 @@ async function loadAllData(forceFull = false) {
         companyRead('items', '*, categories(name), item_units(*)').order('name')
       ]);
       state.categories = catRes.data || [];
-      state.items = itemRes.data || [];
+      setItemsAndRefreshCart(itemRes);
       renderDashboard();
       renderItemsTable();
       populateDropdowns();
@@ -4561,7 +4600,7 @@ async function loadAllData(forceFull = false) {
     if (setRes.data && !state.company) state.settings = setRes.data;
     state.categories = catRes.data || [];
     state.partners = partRes.data || [];
-    state.items = itemRes.data || [];
+    setItemsAndRefreshCart(itemRes);
     state.transactions = txRes.data || [];
     state.partnerPrices = ppRes.data || [];
     window._supplyBooted = true;
@@ -5276,6 +5315,7 @@ async function startEditTransaction(txId) {
       const row = container.lastElementChild;
       if (!row) return;
 
+      row.dataset.editDetail = '1';
       const sel = row.querySelector('select.cart-item');
       sel.value = d.item_id || '';
       onCartItemChange(row.id);

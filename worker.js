@@ -53,45 +53,54 @@ function allowedOrigin(request) {
   }
 }
 
-async function checkSession(request, env) {
-  const authorization = request.headers.get('Authorization') || '';
-  const login = () => error(401, 'Sesi tidak valid atau sudah berakhir. Silakan login ulang.');
-  if (!/^Bearer [^\s,]+$/i.test(authorization)) return login();
-
+async function checkSession(authorization, companyId, env) {
   const base = (env.SUPABASE_URL?.trim() || SUPABASE_URL).replace(/\/+$/, '');
   const apikey = env.SUPABASE_ANON_KEY?.trim() || SUPABASE_KEY;
+  const verify = (path, body) => fetch(base + path, {
+    method: body ? 'POST' : 'GET',
+    headers: { apikey, Authorization: authorization, 'Content-Type': 'application/json' },
+    body: body && JSON.stringify(body),
+    redirect: 'manual',
+    signal: AbortSignal.timeout(8000)
+  });
+  const unavailable = () => error(503, 'Verifikasi sesi sedang bermasalah. Coba lagi. (OCR-AUTH)');
+  const denied = () => error(403, 'Akses layanan Supply tidak aktif untuk perusahaan ini.');
   try {
-    const response = await fetch(base + '/auth/v1/user', {
-      headers: { apikey, Authorization: authorization },
-      redirect: 'manual',
-      signal: AbortSignal.timeout(8000)
-    });
-    if (response.ok) {
-      const user = await response.json();
-      return user?.id ? null : login();
-    }
-    if ([400, 401, 403].includes(response.status)) return login();
-    console.error('OCR auth', response.status);
-  } catch (err) {
-    console.error('OCR auth', err.name);
+    const response = await verify('/auth/v1/user');
+    if ([400, 401, 403].includes(response.status)) return loginRequired();
+    if (!response.ok) return unavailable();
+    const user = await response.json();
+    if (!user?.id) return loginRequired();
+
+    const access = await verify('/rest/v1/rpc/supply_can_access_company', { p_company_id: companyId });
+    if (access.status >= 500) return unavailable();
+    if (access.status !== 200 || (await access.json()) !== true) return denied();
+
+    const profile = await verify('/rest/v1/user_profiles?id=eq.' + encodeURIComponent(user.id) + '&select=is_active&limit=1');
+    if (profile.status >= 500) return unavailable();
+    if (profile.status !== 200) return denied();
+    const rows = await profile.json();
+    if (!Array.isArray(rows)) return unavailable();
+    // Super Admin yang hanya ada di user_roles dapat tidak memiliki baris profil.
+    if (rows[0]?.is_active === false) return error(403, 'Akun Anda sedang nonaktif.');
+    if (rows.length && rows[0]?.is_active !== true) return unavailable();
+    return null;
+  } catch {
+    return unavailable();
   }
-  return error(503, 'Verifikasi sesi sedang bermasalah. Coba lagi. (OCR-AUTH)');
 }
 
-async function scanNota(request, env) {
+function loginRequired() {
+  return error(401, 'Sesi tidak valid atau sudah berakhir. Silakan login ulang.');
+}
+
+async function scanNota({ imageBase64, mimeType }, env) {
   const key = env.GEMINI_API_KEY?.trim();
   if (!key) {
     console.error('OCR: GEMINI_API_KEY belum diatur');
     return error(503, 'Layanan scan belum tersedia. (OCR-CONFIG)');
   }
 
-  if (!request.headers.get('content-type')?.startsWith('application/json')) {
-    return error(415, 'Kirim foto sebagai JSON.');
-  }
-  if (Number(request.headers.get('content-length')) > 8_500_000) {
-    return error(413, 'Ukuran foto terlalu besar.');
-  }
-  const { imageBase64, mimeType } = await request.json().catch(() => null) || {};
   if (!['image/jpeg', 'image/png', 'image/webp'].includes(mimeType) ||
       typeof imageBase64 !== 'string' || !imageBase64 || imageBase64.length > 8_400_000 ||
       imageBase64.length % 4 || !/^[A-Za-z0-9+/]+={0,2}$/.test(imageBase64)) {
@@ -165,7 +174,20 @@ export default {
         { status: 405, headers: { Allow: 'POST' } }
       );
     }
-    const denied = await checkSession(request, env);
-    return denied || scanNota(request, env);
+    const authorization = request.headers.get('Authorization') || '';
+    if (!/^Bearer [^\s,]+$/i.test(authorization)) return loginRequired();
+    if (!request.headers.get('content-type')?.startsWith('application/json')) {
+      return error(415, 'Kirim foto sebagai JSON.');
+    }
+    if (Number(request.headers.get('content-length')) > 8_500_000) {
+      return error(413, 'Ukuran foto terlalu besar.');
+    }
+    const payload = await request.json().catch(() => null);
+    const companyId = payload?.companyId;
+    if (typeof companyId !== 'string' || !/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(companyId)) {
+      return error(400, 'ID perusahaan tidak valid.');
+    }
+    const denied = await checkSession(authorization, companyId, env);
+    return denied || scanNota(payload, env);
   }
 };

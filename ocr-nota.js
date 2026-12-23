@@ -58,16 +58,29 @@
     return highest >= 0.75 && highest - second >= 0.08 ? best : null;
   }
 
-  function selectUnit(row, unit) {
-    const units = row.querySelector('.cart-unit');
-    const option = Array.from(units.options).find(o => normalize(o.value.split('|')[1]) === normalize(unit));
+  function confirmUnit(row) {
+    delete row.dataset.ocrUnitUnmatched;
     row.querySelector('.ocr-unit-warning')?.remove();
+  }
+
+  function selectUnit(row, unit, replacingItem = false) {
+    const units = row.querySelector('.cart-unit');
+    const key = normalize(unit);
+    const option = key && Array.from(units.options).find(o => normalize(o.value.split('|')[1]) === key);
+    confirmUnit(row);
     if (option) {
       units.value = option.value;
-    } else {
+    } else if (!replacingItem) {
+      row.dataset.ocrUnitUnmatched = '1';
       const warning = document.createElement('p');
       warning.className = 'ocr-unit-warning mt-1 text-xs font-semibold text-amber-800';
       warning.textContent = `Nota: "${unit || 'tidak terbaca'}" — cek satuan & konversi`;
+      const confirm = document.createElement('button');
+      confirm.type = 'button';
+      confirm.className = 'block mt-1 underline';
+      confirm.textContent = `Konfirmasi ${units.value.split('|')[1]}`;
+      confirm.addEventListener('click', () => confirmUnit(row));
+      warning.appendChild(confirm);
       units.after(warning);
     }
     recalcRow(row.id);
@@ -79,9 +92,7 @@
     const row = cart.lastElementChild;
     row.dataset.ocrFile = fingerprint;
     const select = row.querySelector('.cart-item');
-    row.querySelector('.cart-unit').addEventListener('change', () => {
-      row.querySelector('.ocr-unit-warning')?.remove();
-    });
+    row.querySelector('.cart-unit').addEventListener('change', () => confirmUnit(row));
     row.querySelector('.cart-qty').value = line.qty;
     if (item) {
       select.value = item.id;
@@ -96,14 +107,19 @@
       note.textContent = 'Nota: "' + line.raw_name + '" — pilih manual atau tambah di Master Barang';
       row.firstElementChild.appendChild(note);
     }
+    let previousItem = select.value;
     select.addEventListener('change', () => {
+      if (select.value === previousItem) return;
+      const replacingItem = Boolean(previousItem);
+      previousItem = select.value;
       if (!select.value) {
+        confirmUnit(row);
         row.dataset.ocrUnmatched = '1';
         row.classList.add('bg-amber-50', 'border-amber-300');
         return;
       }
       delete row.dataset.ocrUnmatched;
-      selectUnit(row, line.unit);
+      selectUnit(row, line.unit, replacingItem);
       row.querySelector('.ocr-note')?.remove();
       row.classList.remove('bg-amber-50', 'border-amber-300');
       row.classList.add('bg-neutral-50', 'border-swiss-line');
@@ -152,6 +168,8 @@
   async function scan() {
     const file = receipt.files[0];
     if (!file || button.disabled || button.hidden) return;
+    const companyId = requireCompanyId();
+    if (!companyId) return;
     const fingerprint = [file.name, file.size, file.lastModified].join('|');
     const replace = fingerprint === lastFingerprint;
     if (replace && !confirm('Foto ini sudah dipindai. Timpa baris hasil scan foto ini di keranjang?')) return;
@@ -169,10 +187,10 @@
       const response = await fetch('/api/scan-nota', {
         method: 'POST', signal,
         headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
-        body: JSON.stringify({ imageBase64, mimeType: 'image/jpeg' })
+        body: JSON.stringify({ companyId, imageBase64, mimeType: 'image/jpeg' })
       });
       const nota = await response.json();
-      if (signal.aborted || receipt.files[0] !== file || window._editingTxId || type.value !== 'IN') return;
+      if (signal.aborted || companyId !== getActiveCompanyId() || receipt.files[0] !== file || window._editingTxId || type.value !== 'IN') return;
       if (!response.ok) return showToast(nota.error || 'Scan nota gagal.', 'error');
       applyReceipt(nota, fingerprint, replace);
     } catch {
