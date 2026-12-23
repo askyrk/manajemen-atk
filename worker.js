@@ -1,6 +1,6 @@
 const models = [
-  'gemini-2.5-flash',
   'gemini-2.5-flash-lite',
+  'gemini-2.5-flash',
   'gemini-flash-latest'
 ];
 const text = { type: 'STRING' };
@@ -111,7 +111,7 @@ async function scanNota(request, env) {
       response = await fetch(url, {
         method: 'POST',
         body,
-        signal: AbortSignal.timeout(15000),
+        signal: AbortSignal.timeout(25000),
         headers: { 'Content-Type': 'application/json', 'x-goog-api-key': key }
       });
     } catch (err) {
