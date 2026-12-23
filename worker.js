@@ -1,6 +1,5 @@
 const models = [
-  'gemini-2.5-flash-lite',
-  'gemini-2.5-flash',
+  'gemini-flash-lite-latest',
   'gemini-flash-latest'
 ];
 const text = { type: 'STRING' };
