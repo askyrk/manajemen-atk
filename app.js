@@ -351,6 +351,7 @@ function onTxTypeChange() {
   else label.textContent = 'Unit / Keterangan (Opsional)';
   updatePartnerDropdown();
   refreshCartAutoPrices();
+  document.dispatchEvent(new Event('tx-mode-change'));
 }
 
 function updatePartnerDropdown() {
@@ -4612,7 +4613,7 @@ function toggleShippingFormBox() {
   const box = document.getElementById('tx-shipping-box');
   const typeSelect = document.getElementById('tx-type');
   if (!box || !typeSelect) return;
-  box.classList.toggle('hidden', typeSelect.value !== 'OUT');
+  box.classList.toggle('hidden', !['IN', 'OUT'].includes(typeSelect.value));
 }
 
 function injectShippingControls() {
@@ -4652,7 +4653,7 @@ function injectShippingControls() {
   toggleShippingFormBox();
 }
 
-// Sisipkan otomatis shipping_cost & shipping_note saat simpan transaksi STOK KELUAR
+// Sisipkan otomatis shipping_cost & shipping_note saat simpan transaksi masuk/keluar
 (function hookShippingInsert() {
   if (typeof db === 'undefined' || !db || db.__shippingHooked) return;
   db.__shippingHooked = true;
@@ -4665,9 +4666,9 @@ function injectShippingControls() {
         const costEl = document.getElementById('tx-shipping-cost');
         const noteEl = document.getElementById('tx-shipping-note');
         const applyRow = (r) => {
-          if (r && r.type === 'OUT') {
+          if (r && ['IN', 'OUT'].includes(r.type)) {
             const shipCost = Math.max(0, Number(costEl?.value) || 0);
-            const shipNote = (noteEl?.value || '').trim() || (shipCost > 0 ? 'GRAB' : '');
+            const shipNote = (noteEl?.value || '').trim() || (r.type === 'OUT' && shipCost > 0 ? 'GRAB' : '');
             return { ...r, shipping_cost: shipCost, shipping_note: shipNote };
           }
           return r;
@@ -5376,12 +5377,14 @@ async function updateExistingTransaction(txId) {
       notes
     };
 
-    if (type === 'OUT') {
+    if (type === 'IN' || type === 'OUT') {
       const shipCost = Math.max(0, Number(document.getElementById('tx-shipping-cost')?.value) || 0);
-      const shipNote = (document.getElementById('tx-shipping-note')?.value || '').trim() || (shipCost > 0 ? 'GRAB' : '');
+      const shipNote = (document.getElementById('tx-shipping-note')?.value || '').trim() || (type === 'OUT' && shipCost > 0 ? 'GRAB' : '');
       txUpdate.shipping_cost = shipCost;
       txUpdate.shipping_note = shipNote;
+    }
 
+    if (type === 'OUT') {
       const arStatusEl = document.getElementById('tx-ar-status');
       const arDueEl = document.getElementById('tx-ar-due-date');
       if (arStatusEl) {

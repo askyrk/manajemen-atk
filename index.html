@@ -923,6 +923,7 @@
             <div>
               <label class="block font-mono text-[11px] uppercase mb-1">Foto Nota (Opsional → Auto Google Drive)</label>
               <input type="file" id="tx-receipt-file" accept="image/*" multiple class="swiss-input text-xs file:mr-3 file:py-1 file:px-2 file:border file:border-swiss-ink file:bg-neutral-100 file:text-xs file:font-mono" />
+              <button type="button" id="btn-scan-nota" hidden aria-live="polite" title="Kirim foto pertama ke Gemini untuk membaca nota" class="mt-2 border border-swiss-ink px-3 py-1.5 text-xs font-mono font-semibold hover:bg-swiss-ink hover:text-white disabled:opacity-60 disabled:cursor-wait">✨ Scan Nota (AI)</button>
             </div>
           </div>
 
@@ -1824,7 +1825,8 @@
   </div>
   <script src="config.js"></script>
   <script src="supply-sso.js?v=1"></script>
-  <script src="app.js?v=2"></script>
+  <script src="app.js?v=3"></script>
+  <script src="ocr-nota.js"></script>
   <!-- MODAL DAFTAR AKUN STAF -->
   <div id="modal-register" class="hidden fixed inset-0 bg-black/60 z-50 flex items-center justify-center p-4">
     <div class="bg-white border-2 border-swiss-ink w-full max-w-md p-6 space-y-4">
