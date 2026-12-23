@@ -583,6 +583,11 @@
     }
   </style>
   <style>
+    /* Konten terproteksi tetap tertutup saat stylesheet CDN belum siap. */
+    #app-screen.hidden, .nav-btn.hidden, .tab-section.hidden, #no-module-access.hidden,
+    #login-screen.hidden, #admin-users-section.hidden {
+      display: none !important;
+    }
     /* Pengaman UI jika izin hapus transaksi dimatikan */
     body.no-delete-tx #tx-history-body button[data-action="delete"] {
       display: none !important;
@@ -757,20 +762,20 @@
           <button onclick="switchTab('items')" data-tab="items" class="nav-btn w-full text-left px-3 py-2.5 text-xs font-semibold uppercase tracking-wider flex items-center justify-between hover:bg-neutral-100">
             <span>03 / Master Barang</span>
           </button>
-          <button onclick="switchTab('stockopname'); loadStockOpname();" data-tab="stockopname" class="nav-btn w-full text-left px-3 py-2.5 text-xs font-semibold uppercase tracking-wider flex items-center justify-between hover:bg-neutral-100">
+          <button onclick="switchTab('stockopname')" data-tab="stockopname" class="nav-btn w-full text-left px-3 py-2.5 text-xs font-semibold uppercase tracking-wider flex items-center justify-between hover:bg-neutral-100">
             <span>04 / Stock Opname</span>
           </button>
           <p class="px-3 pt-4 pb-1 font-mono text-[10px] uppercase tracking-widest text-swiss-muted border-t border-swiss-line mt-2">Laporan & Analisa</p>
           <button onclick="switchTab('reports')" data-tab="reports" class="nav-btn w-full text-left px-3 py-2.5 text-xs font-semibold uppercase tracking-wider flex items-center justify-between hover:bg-neutral-100">
             <span>05 / Kartu Stok & Arsip</span>
           </button>
-          <button onclick="switchTab('recap'); loadRecapData();" data-tab="recap" class="nav-btn w-full text-left px-3 py-2.5 text-xs font-semibold uppercase tracking-wider flex items-center justify-between hover:bg-neutral-100">
+          <button onclick="switchTab('recap')" data-tab="recap" class="nav-btn w-full text-left px-3 py-2.5 text-xs font-semibold uppercase tracking-wider flex items-center justify-between hover:bg-neutral-100">
             <span>06 / Rekap Divisi & Toko</span>
           </button>
-          <button onclick="switchTab('prices'); loadPriceAnalysis();" data-tab="prices" class="nav-btn w-full text-left px-3 py-2.5 text-xs font-semibold uppercase tracking-wider flex items-center justify-between hover:bg-neutral-100">
+          <button onclick="switchTab('prices')" data-tab="prices" class="nav-btn w-full text-left px-3 py-2.5 text-xs font-semibold uppercase tracking-wider flex items-center justify-between hover:bg-neutral-100">
             <span>07 / Analisa Harga</span>
           </button>
-          <button onclick="switchTab('pricing'); loadPricingAndProfit();" data-tab="pricing" class="nav-btn w-full text-left px-3 py-2.5 text-xs font-semibold uppercase tracking-wider flex items-center justify-between hover:bg-neutral-100">
+          <button onclick="switchTab('pricing')" data-tab="pricing" class="nav-btn w-full text-left px-3 py-2.5 text-xs font-semibold uppercase tracking-wider flex items-center justify-between hover:bg-neutral-100">
             <span>08 / Harga & Laba</span>
           </button>
           <p class="px-3 pt-4 pb-1 font-mono text-[10px] uppercase tracking-widest text-swiss-muted border-t border-swiss-line mt-2">Master & Sistem</p>
@@ -803,13 +808,16 @@
     <main class="flex-1 bg-swiss-bg p-4 md:p-8 overflow-x-hidden">
 
       <!-- ============ TAB 1: DASHBOARD ============ -->
-      <section id="tab-dashboard" class="tab-section space-y-6">
+      <p id="no-module-access" role="status" class="hidden bg-white border border-swiss-line p-6 text-sm">
+        Anda belum memiliki akses ke modul mana pun. Hubungi admin.
+      </p>
+      <section id="tab-dashboard" class="tab-section hidden space-y-6">
         <div class="flex flex-col sm:flex-row sm:items-end justify-between border-b-2 border-swiss-ink pb-4 gap-3">
           <div>
             <p class="font-mono text-xs uppercase tracking-widest text-swiss-muted">01 — Ringkasan Operasional</p>
             <h2 class="text-2xl md:text-3xl font-extrabold uppercase tracking-tight">Dashboard Stok</h2>
           </div>
-          <button onclick="switchTab('transactions')" class="bg-swiss-red text-white px-4 py-2.5 text-xs font-semibold uppercase tracking-wider hover:bg-swiss-ink transition-colors">
+          <button onclick="switchTab('transactions')" data-requires-tab="transactions" class="bg-swiss-red text-white px-4 py-2.5 text-xs font-semibold uppercase tracking-wider hover:bg-swiss-ink transition-colors">
             + Input Transaksi Baru
           </button>
         </div>
@@ -873,7 +881,7 @@
           <div class="bg-white border border-swiss-ink">
             <div class="px-4 py-3 border-b border-swiss-ink flex items-center justify-between bg-neutral-50">
               <h3 class="font-bold text-xs uppercase tracking-wider">Transaksi Terakhir</h3>
-              <button onclick="switchTab('transactions')" class="font-mono text-[11px] underline">Lihat Semua</button>
+              <button onclick="switchTab('transactions')" data-requires-tab="transactions" class="font-mono text-[11px] underline">Lihat Semua</button>
             </div>
             <div class="overflow-x-auto">
               <table class="w-full text-left text-xs">
@@ -906,7 +914,7 @@
               <select id="tx-type" onchange="onTxTypeChange()" class="swiss-input font-semibold">
                 <option value="IN">STOK MASUK (BELI)</option>
                 <option value="OUT">STOK KELUAR (PAKAI / KIRIM)</option>
-                <option value="ADJUSTMENT">STOCK OPNAME (PENYESUAIAN)</option>
+                <option value="ADJUSTMENT" hidden disabled>STOCK OPNAME (PENYESUAIAN)</option>
               </select>
             </div>
             <div>
@@ -1662,7 +1670,7 @@
             </div>
             <div>
               <label class="block font-mono text-[11px] uppercase mb-1">Secret Key (Sama dengan di Apps Script)</label>
-              <input type="password" id="set-gdrive-key" class="swiss-input font-mono text-xs" placeholder="Kode rahasia buatan Anda" />
+              <input type="password" id="set-gdrive-key" autocomplete="off" class="swiss-input font-mono text-xs" placeholder="Kode rahasia buatan Anda" />
             </div>
           </div>
 
@@ -1810,6 +1818,7 @@
         <input type="file" id="import-file-input" accept=".xlsx,.xls,.csv" onchange="handleImportFile(event)"
           class="swiss-input text-xs file:mr-3 file:py-1.5 file:px-3 file:border file:border-swiss-ink file:bg-neutral-100 file:text-xs file:font-mono" />
       </div>
+      <p id="import-price-warning" class="hidden text-xs text-amber-800" role="status">Anda tidak memiliki akses harga. Kolom HPP, harga jual dan harga satuan akan diabaikan.</p>
       <div id="item-import-errors" role="alert" class="max-h-32 overflow-y-auto whitespace-pre-line text-xs text-red-700 empty:hidden"></div>
 
       <div id="import-preview-wrapper" class="hidden space-y-3">
@@ -1844,7 +1853,7 @@
   </div>
   <script src="config.js"></script>
   <script src="supply-sso.js?v=1"></script>
-  <script src="app.js?v=6"></script>
+  <script src="app.js?v=7"></script>
   <script src="ocr-nota.js"></script>
   <!-- MODAL DAFTAR AKUN STAF -->
   <div id="modal-register" class="hidden fixed inset-0 bg-black/60 z-50 flex items-center justify-center p-4">

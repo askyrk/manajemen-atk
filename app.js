@@ -3,12 +3,29 @@
 // ==========================================
 const db = window.supabase.createClient(SUPABASE_URL, SUPABASE_KEY, supplySso.options);
 
-document.getElementById('login-sso').href =
-  'https://account.veropsa.com/?next=' + encodeURIComponent(window.location.origin);
+function requestedCompanySlug() {
+  const params = new URLSearchParams(location.search);
+  const slugs = [...params.getAll('c'), ...params.getAll('company')];
+  if (!slugs.length) return null;
+  return slugs.length === 1 && /^[a-z0-9-]+$/.test(slugs[0]) ? slugs[0] : '';
+}
+
+const loginSlug = requestedCompanySlug();
+const ssoLink = document.getElementById('login-sso');
+if (loginSlug === '') {
+  ssoLink.removeAttribute('href');
+  ssoLink.textContent = 'Tautan perusahaan tidak valid. Periksa kode perusahaan.';
+} else {
+  const destination = location.origin + (loginSlug ? '?c=' + loginSlug : '');
+  ssoLink.href = 'https://account.veropsa.com/?next=' + encodeURIComponent(destination);
+}
 
 let state = {
   user: null,
-  settings: { company_name: 'SISTEM INVENTARIS ATK', subtitle: 'Manajemen Stok & Operasional', address: '', gdrive_script_url: '', gdrive_secret_key: '' },
+  company: null,
+  profile: null,
+  driveConfig: null,
+  settings: {},
   categories: [],
   partners: [],
   items: [],
@@ -22,13 +39,25 @@ let state = {
 // UTILITAS & FORMATTER
 // ==========================================
 function getActiveCompanyId() {
-  return state.company?.id || state.userProfile?.company_id || null;
+  return state.company?.id || null;
 }
 
 function requireCompanyId() {
   const companyId = getActiveCompanyId();
   if (!companyId) showToast('Perusahaan aktif tidak ditemukan. Silakan login ulang.', 'error');
   return companyId;
+}
+
+function requireModuleCompany(tab) {
+  if (!userCanAccessTab(tab)) {
+    showToast('Anda tidak memiliki akses ke modul ini.', 'error');
+    return null;
+  }
+  return requireCompanyId();
+}
+
+function assertActiveCompany(companyId) {
+  if (!companyId || companyId !== getActiveCompanyId()) throw new Error('Perusahaan aktif berubah. Muat ulang data.');
 }
 
 function companyRead(table, columns) {
@@ -39,6 +68,7 @@ function companyRead(table, columns) {
 
 async function fetchAllPaged(queryBuilderFn, { pageSize = 1000, maxPages = 100 } = {}) {
   const companyId = getActiveCompanyId();
+  const version = loginVersion;
   const rows = [];
   for (let page = 0; page < maxPages; page++) {
     const from = page * pageSize;
@@ -47,7 +77,7 @@ async function fetchAllPaged(queryBuilderFn, { pageSize = 1000, maxPages = 100 }
       .order('id', { ascending: true })
       .range(from, from + pageSize - 1);
     if (error) throw error;
-    if (companyId !== getActiveCompanyId()) throw new Error('Perusahaan aktif berubah.');
+    if (version !== loginVersion || companyId !== getActiveCompanyId()) throw new Error('Sesi atau perusahaan aktif berubah.');
     if (!Array.isArray(data)) throw new Error('Respons data tidak lengkap.');
     rows.push(...data);
     if (data.length < pageSize) return rows;
@@ -149,9 +179,9 @@ function formatStockPlain(item) {
   return formatStockBreakdown(item, true);
 }
 
-function contractPrice(itemId, partnerId, unit) {
+function contractPrice(itemId, partnerId, unit, contracts = state.partnerPrices) {
   if (!partnerId || !unit) return null;
-  const match = state.partnerPrices.find(p => p.partner_id === partnerId && p.item_id === itemId &&
+  const match = contracts.find(p => p.partner_id === partnerId && p.item_id === itemId &&
     String(p.unit_name || '').trim().toUpperCase() === unit.trim().toUpperCase());
   if (match?.custom_price == null || match.custom_price === '') return null;
   const price = Number(match.custom_price);
@@ -159,12 +189,12 @@ function contractPrice(itemId, partnerId, unit) {
 }
 
 // Harga manual dijaga oleh autoFillRowPrice. Kontrak berlaku per satuan, riwayat per base.
-function calculateAutoSellSubtotal(itemId, partnerId, inputQty, inputUnit, factor, recalled = null) {
-  const item = state.items.find(i => i.id === itemId);
+function calculateAutoSellSubtotal(itemId, partnerId, inputQty, inputUnit, factor, recalled = null,
+    item = state.items.find(i => i.id === itemId), contracts = state.partnerPrices) {
   if (!item || !inputQty) return 0;
   const qty = Number(inputQty);
   const baseQty = qty * Number(factor || 1);
-  const contract = contractPrice(itemId, partnerId, inputUnit);
+  const contract = contractPrice(itemId, partnerId, inputUnit, contracts);
   if (contract !== null) return qty * contract;
   if (recalled > 0) return baseQty * recalled;
   const unit = (item.item_units || []).find(u =>
@@ -190,20 +220,38 @@ function showLogin() {
   document.getElementById('app-screen').classList.add('hidden');
 }
 
+let loginVersion = 0;
+
 async function showApp() {
-  document.getElementById('login-screen').classList.add('hidden');
-  document.getElementById('app-screen').classList.remove('hidden');
-  document.getElementById('user-email-display').textContent = state.user.email;
+  const version = ++loginVersion;
+  try {
+    if (!await loadActiveSupplyTenant(version) || version !== loginVersion) return;
+    const first = ALL_TABS_META.find(tab => userCanAccessTab(tab.id));
+    applyUserPermissions();
+    applyWhiteLabel();
+    document.getElementById('login-screen').classList.add('hidden');
+    document.getElementById('user-email-display').textContent = state.user.email;
+    document.getElementById('no-module-access').classList.toggle('hidden', Boolean(first));
+    document.getElementById('app-screen').classList.remove('hidden');
+    if (!first) return;
 
-  const today = getLocalDateString();
-  document.getElementById('tx-date').value = today;
-  document.getElementById('filter-tx-month').value = today.substring(0, 7);
-  document.getElementById('filter-receipt-month').value = today.substring(0, 7);
-
-  await loadAllData();
-  switchTab('dashboard');
-  onTxTypeChange();
-  resetCart();
+    const today = getLocalDateString();
+    document.getElementById('tx-date').value = today;
+    document.getElementById('filter-tx-month').value = today.substring(0, 7);
+    document.getElementById('filter-receipt-month').value = today.substring(0, 7);
+    await loadAllData(true);
+    if (version !== loginVersion) return;
+    if (userCanAccessTab('transactions')) {
+      injectARFormControls();
+      injectShippingControls();
+      onTxTypeChange();
+      resetCart();
+    }
+    switchTab(first.id);
+    if (first.id === 'dashboard' && arCanAccess()) await loadARData();
+  } catch (err) {
+    if (version === loginVersion) showSupplyBlockedOverlay('Akses Supply Dibatasi', 'Gagal memeriksa akses. Muat ulang halaman untuk mencoba lagi.');
+  }
 }
 
 document.getElementById('login-form').addEventListener('submit', async (e) => {
@@ -231,8 +279,8 @@ document.getElementById('login-form').addEventListener('submit', async (e) => {
 
 async function logout() {
   const draftKey = getSODraftKey();
-  soDraftOwner = null;
-  soDraft = emptySODraft();
+  loginVersion++;
+  resetSupplySession();
   try {
     await db.auth.signOut();
   } finally {
@@ -251,6 +299,9 @@ document.getElementById('mobile-menu-toggle').addEventListener('click', () => {
 // NAVIGASI TAB
 // ==========================================
 function switchTab(tabName) {
+  if (!userCanAccessTab(tabName)) {
+    return showToast('Anda tidak memiliki izin mengakses menu tersebut.', 'error');
+  }
   document.querySelectorAll('.tab-section').forEach(s => s.classList.add('hidden'));
   document.getElementById(`tab-${tabName}`).classList.remove('hidden');
 
@@ -265,26 +316,32 @@ function switchTab(tabName) {
   if (tabName === 'reports') {
     loadStockCard();
     loadReceiptGallery();
-  }
+  } else if (tabName === 'stockopname') loadStockOpname();
+  else if (tabName === 'recap') {
+    injectLembagaExportBtn();
+    injectNotaBeliExportBtn();
+    loadRecapData();
+    if (arCanAccess()) loadARData();
+  } else if (tabName === 'prices') loadPriceAnalysis();
+  else if (tabName === 'pricing') loadPricingAndProfit();
+  else if (tabName === 'settings' && state.profile.is_super_admin) loadUserManagement();
 }
 
 // ==========================================
 // IDENTITAS PERUSAHAAN
 // ==========================================
 function applyWhiteLabel() {
+  if (!state.company) return;
+  applySupplyBranding(state.company);
   const s = state.settings;
-  document.title = s.company_name || 'Sistem Inventaris ATK';
-  document.querySelectorAll('.brand-name').forEach(el => el.textContent = s.company_name || 'SISTEM INVENTARIS ATK');
-  document.querySelectorAll('.brand-subtitle').forEach(el => el.textContent = s.subtitle || '');
-  const loginTitle = document.getElementById('login-company-name');
-  if (loginTitle) loginTitle.textContent = s.company_name || 'SISTEM INVENTARIS ATK';
-
+  const integrations = userCanAccessTab('settings') && state.driveConfig?.company_id === getActiveCompanyId()
+    ? state.driveConfig.integrations : {};
   document.getElementById('set-company').value = s.company_name || '';
   document.getElementById('set-subtitle').value = s.subtitle || '';
   document.getElementById('set-address').value = s.address || '';
   document.getElementById('set-admin-wa').value = s.admin_wa || '';
-  document.getElementById('set-gdrive-url').value = s.gdrive_script_url || '';
-  document.getElementById('set-gdrive-key').value = s.gdrive_secret_key || '';
+  document.getElementById('set-gdrive-url').value = integrations.supply_drive_webhook || '';
+  document.getElementById('set-gdrive-key').value = integrations.supply_drive_secret || '';
 }
 
 function populateDropdowns() {
@@ -415,6 +472,7 @@ function updatePartnerDropdown() {
 document.getElementById('tx-partner').addEventListener('change', refreshPartnerPrices);
 
 function autoFillRowPrice(rowId) {
+  if (!canViewPrices()) return;
   const type = document.getElementById('tx-type').value;
   if (type !== 'OUT') return;
 
@@ -673,14 +731,19 @@ function parseReceiptUrls(raw) {
   return str.split(/[\n|]+/).map(s => s.trim()).filter(Boolean);
 }
 
-async function uploadReceiptToDrive(file, dateStr, refNo, indexSuffix = '') {
-  const url = (state.settings.gdrive_script_url || '').trim();
-  const secretKey = (state.settings.gdrive_secret_key || '').trim();
+async function uploadReceiptToDrive(file, dateStr, refNo, indexSuffix = '', companyId = getActiveCompanyId()) {
+  const config = state.driveConfig;
+  const matches = () => companyId && companyId === getActiveCompanyId() &&
+    config === state.driveConfig && config?.company_id === companyId;
+  if (!matches()) throw new Error('Konfigurasi Google Drive tidak sesuai dengan perusahaan aktif. Unggahan dibatalkan.');
+  const url = (config.integrations?.supply_drive_webhook || '').trim();
+  const secretKey = (config.integrations?.supply_drive_secret || '').trim();
   if (!url || !secretKey) {
     throw new Error('URL Apps Script atau Secret Key belum diisi di menu 06 / Pengaturan.');
   }
 
   const base64 = await compressImageToBase64(file);
+  if (!matches()) throw new Error('Perusahaan atau konfigurasi Drive berubah. Unggahan dibatalkan.');
   const cleanRef = refNo.replace(/[^a-zA-Z0-9-_]/g, '');
   const fileName = `${dateStr}_${cleanRef}${indexSuffix}.jpg`;
 
@@ -714,6 +777,7 @@ async function submitTransaction(txId) {
   if (!companyId) return;
   btn.disabled = true;
   try {
+    checkTransactionAccess(document.getElementById('tx-type').value);
     const sequence = partnerPriceSequence;
     const partner = document.getElementById('tx-partner').value;
     if (canRecallPrice(partner, sequence)) {
@@ -739,6 +803,41 @@ async function submitTransaction(txId) {
   } finally {
     btn.disabled = false;
     btn.textContent = window._editingTxId ? 'Simpan Perubahan Nota' : 'Simpan Transaksi';
+  }
+}
+
+// Harga untuk operasional staf hanya diambil untuk barang yang akan dikirim ke RPC.
+// Hasil perhitungan tidak dimasukkan ke formulir, tabel master atau cache Auto-Recall.
+async function priceOutgoingLines(lines, partnerId, companyId) {
+  const ids = [...new Set(lines.map(line => line.item_id))];
+  for (let offset = 0; offset < ids.length; offset += 100) {
+    assertActiveCompany(companyId);
+    const batch = ids.slice(offset, offset + 100);
+    const [items, contracts] = await Promise.all([
+      fetchAllPaged(() => companyRead('items', 'id, default_sell_price, item_units(unit_name, sell_price)')
+        .in('id', batch).eq('item_units.company_id', companyId)),
+      partnerId ? fetchAllPaged(() => companyRead('partner_prices', 'item_id, partner_id, unit_name, custom_price')
+        .eq('partner_id', partnerId).in('item_id', batch)) : []
+    ]);
+    const selected = lines.filter(line => batch.includes(line.item_id));
+    const missing = selected.filter(line => contractPrice(line.item_id, partnerId, line.input_unit, contracts) === null);
+    const prices = partnerId && missing.length
+      ? await fetchPartnerPrices(partnerId, [...new Set(missing.map(line => line.item_id))]) : {};
+    if (!prices) throw new Error('Gagal memeriksa riwayat harga. Silakan coba lagi.');
+    for (const line of selected) {
+      const item = items.find(i => i.id === line.item_id);
+      if (!item) throw new Error('Barang tidak ditemukan di perusahaan aktif.');
+      line.subtotal = Math.round(calculateAutoSellSubtotal(line.item_id, partnerId, line.input_qty,
+        line.input_unit, line.conversion_factor, prices[line.item_id]?.unitPrice, item, contracts));
+    }
+  }
+}
+
+function checkTransactionAccess(type) {
+  if (!userCanAccessTab('transactions')) throw new Error('Anda tidak memiliki akses transaksi.');
+  if (!['IN', 'OUT', 'ADJUSTMENT'].includes(type)) throw new Error('Jenis transaksi tidak valid.');
+  if (type === 'ADJUSTMENT' && !userCanAccessTab('stockopname')) {
+    throw new Error('Stock Opname tidak aktif atau Anda tidak memiliki akses.');
   }
 }
 
@@ -770,7 +869,9 @@ async function persistTransaction(txId, companyId, btn) {
     return showToast('Tanggal dan No. Bukti wajib diisi.', 'error');
   }
 
+  checkTransactionAccess(type);
   const itemsPayload = [];
+  const outgoing = [];
   for (const r of rows) {
     const itemId = r.querySelector('.cart-item').value;
     const inputQty = Number(r.querySelector('.cart-qty').value);
@@ -786,14 +887,25 @@ async function persistTransaction(txId, companyId, btn) {
     if (!Number.isFinite(inputQty) || !Number.isFinite(factor) || factor <= 0 || !Number.isFinite(subtotal)) {
       return showToast('Periksa jumlah, satuan, dan subtotal barang.', 'error');
     }
-    itemsPayload.push({ item_id: itemId, input_qty: inputQty, input_unit: inputUnit, conversion_factor: factor, subtotal });
+    const line = { item_id: itemId, input_qty: inputQty, input_unit: inputUnit, conversion_factor: factor, subtotal };
+    if (type === 'OUT' && !canViewPrices()) {
+      const old = original?.type === 'OUT' && r.dataset.historicalUnit
+        ? original.transaction_items[r.dataset.detailIndex] : null;
+      if (old && Number(old.input_qty) === inputQty) line.subtotal = Number(old.subtotal || 0);
+      else outgoing.push(line);
+    }
+    itemsPayload.push(line);
   }
 
   if (itemsPayload.length === 0) {
     return showToast('Pilih minimal 1 barang di daftar keranjang.', 'error');
   }
 
-  const status = type === 'OUT' ? document.getElementById('tx-ar-status')?.value || 'UNPAID' : null;
+  const useAR = arCanAccess();
+  if (!useAR && original?.type === 'OUT' && ['UNPAID', 'PARTIAL'].includes(original.payment_status)) {
+    return showToast('Nota masih memiliki piutang. Minta pengguna dengan akses piutang untuk mengeditnya.', 'error');
+  }
+  const status = type !== 'OUT' ? null : useAR ? document.getElementById('tx-ar-status')?.value || 'PAID' : 'PAID';
   const shipping = type === 'ADJUSTMENT' ? 0 : Math.max(0, Number(document.getElementById('tx-shipping-cost')?.value) || 0);
   const shippingNote = document.getElementById('tx-shipping-note')?.value.trim();
   const args = {
@@ -810,17 +922,20 @@ async function persistTransaction(txId, companyId, btn) {
     args.p_expected_updated_at = window._editingTxUpdatedAt || null;
   }
 
+  if (outgoing.length) await priceOutgoingLines(outgoing, partnerId, companyId);
   const urls = parseReceiptUrls(original?.receipt_url);
   for (const file of receiptFiles) {
     btn.textContent = 'Mengupload foto nota...';
     const suffix = txId || receiptFiles.length > 1 ? `_${urls.length + 1}` : '';
-    urls.push(await uploadReceiptToDrive(file, txDate, refNo, suffix));
+    urls.push(await uploadReceiptToDrive(file, txDate, refNo, suffix, companyId));
   }
   args.p_receipt_url = urls.join(' | ') || null;
   if (getActiveCompanyId() !== companyId || window._editingTxId !== txId ||
       (txId && original !== window._editingTxOrig)) {
     return showToast('Perusahaan atau mode transaksi berubah. Periksa kembali draft.', 'error');
   }
+  checkTransactionAccess(type);
+  if (type === 'OUT' && useAR !== arCanAccess()) throw new Error('Izin piutang berubah. Periksa kembali nota.');
   btn.textContent = 'Menyimpan transaksi...';
   const { data: res, error } = txId
     ? await db.rpc('supply_update_transaction', args)
@@ -957,9 +1072,9 @@ async function openTxDetail(txId) {
   let tx, details;
   try {
     const [header, rows] = await Promise.all([
-      companyRead('transactions', 'id, reference_no, transaction_date, type, notes, receipt_url, shipping_cost, shipping_note, partners(name)')
+      companyRead('transactions', `id, reference_no, transaction_date, type, notes, receipt_url, ${canViewPrices() ? 'shipping_cost, shipping_note,' : ''} partners(name)`)
         .eq('id', txId).single(),
-      fetchAllPaged(() => companyRead('transaction_items', 'input_qty, input_unit, base_qty, subtotal, items(sku, name, base_unit)')
+      fetchAllPaged(() => companyRead('transaction_items', `input_qty, input_unit, base_qty, ${canViewPrices() ? 'subtotal,' : ''} items(sku, name, base_unit)`)
         .eq('transaction_id', txId).order('created_at'))
     ]);
     if (header.error) throw header.error;
@@ -969,6 +1084,7 @@ async function openTxDetail(txId) {
     return showToast('Gagal memuat detail nota: ' + err.message, 'error');
   }
 
+  if (companyId !== getActiveCompanyId()) return;
   document.getElementById('detail-tx-ref').textContent = `${tx.reference_no} — ${tx.transaction_date}`;
   const subtotal = details.reduce((s, d) => s + Number(d.subtotal || 0), 0);
   const shipping = Number(tx.shipping_cost) || 0;
@@ -1077,9 +1193,11 @@ function onSellPriceInput() {
 }
 
 let itemModalGeneration = 0;
+let modalUnitNames = new Set();
 
 function openItemModal(itemId = null) {
   itemModalGeneration++;
+  modalUnitNames = new Set();
   document.getElementById('form-item').reset();
   document.getElementById('item-id').value = '';
   document.getElementById('item-units-container').innerHTML = '';
@@ -1096,14 +1214,18 @@ function openItemModal(itemId = null) {
     document.getElementById('item-base-unit').value = item.base_unit;
     document.getElementById('item-min-stock').value = item.min_stock;
     document.getElementById('item-location').value = item.location || '';
-    document.getElementById('item-avg-cost').value = item.avg_cost ?? '';
-    document.getElementById('item-sell-price').value = item.default_sell_price ?? '';
+    document.getElementById('item-avg-cost').value = canViewPrices() ? item.avg_cost ?? '' : '';
+    document.getElementById('item-sell-price').value = canViewPrices() ? item.default_sell_price ?? '' : '';
     onSellPriceInput();
-    (item.item_units || []).forEach(u => addUnitRow(u.unit_name, u.conversion_factor, u.sell_price));
+    (item.item_units || []).forEach(u => {
+      modalUnitNames.add(u.unit_name);
+      addUnitRow(u.unit_name, u.conversion_factor, u.sell_price);
+    });
   } else {
     document.getElementById('modal-item-title').textContent = 'Tambah Barang Baru';
   }
 
+  document.querySelectorAll('#form-item .price-sensitive input').forEach(el => { el.disabled = !canViewPrices(); });
   const cost = document.getElementById('item-avg-cost');
   cost.dataset.initialCost = cost.value;
   document.getElementById('modal-item').classList.remove('hidden');
@@ -1111,6 +1233,7 @@ function openItemModal(itemId = null) {
 
 function closeItemModal() {
   itemModalGeneration++;
+  modalUnitNames.clear();
   document.getElementById('modal-item').classList.add('hidden');
 }
 
@@ -1118,13 +1241,15 @@ function addUnitRow(unitName = '', factor = '', sellPrice = '') {
   const container = document.getElementById('item-units-container');
   const div = document.createElement('div');
   div.className = 'unit-row grid grid-cols-12 gap-1.5 items-center';
-  const priceVal = Number(sellPrice) > 0 ? Number(sellPrice) : '';
+  div.dataset.originalUnit = unitName;
+  const priceVal = canViewPrices() && Number(sellPrice) > 0 ? Number(sellPrice) : '';
   div.innerHTML = `
     <input type="text" placeholder="BOX/PAK" value="${escapeHtml(unitName)}" class="unit-name swiss-input text-xs font-mono uppercase col-span-4" required />
     <input type="number" min="2" step="any" placeholder="Isi (5/12)" value="${escapeHtml(factor)}" class="unit-factor swiss-input text-xs font-mono col-span-3" required />
     <input type="number" min="0" step="any" placeholder="Harga Jual (Ops)" value="${priceVal}" class="unit-sell-price swiss-input text-xs font-mono col-span-4" title="Kosongkan jika ikut harga eceran x isi" />
     <button type="button" onclick="this.parentElement.remove()" class="border border-swiss-ink py-2 text-xs font-mono col-span-1 text-center hover:bg-swiss-red hover:text-white">✕</button>
   `;
+  div.querySelector('.unit-sell-price').disabled = !canViewPrices();
   container.appendChild(div);
 }
 
@@ -1133,10 +1258,12 @@ document.getElementById('form-item').addEventListener('submit', async (e) => {
   const form = e.currentTarget;
   const btn = form.querySelector('[type="submit"]');
   if (btn.disabled) return;
-  const companyId = requireCompanyId();
+  const companyId = requireModuleCompany('items');
   if (!companyId) return;
+  const priced = canViewPrices();
   const generation = itemModalGeneration;
   const id = document.getElementById('item-id').value;
+  const initialNames = new Set(modalUnitNames);
   const cost = document.getElementById('item-avg-cost');
   const payload = {
     sku: document.getElementById('item-sku').value.trim().toUpperCase(),
@@ -1146,7 +1273,7 @@ document.getElementById('form-item').addEventListener('submit', async (e) => {
     min_stock: Number(document.getElementById('item-min-stock').value) || 0,
     location: document.getElementById('item-location').value.trim()
   };
-  if (canViewPrices()) {
+  if (priced) {
     if (!id || Number(cost.value) !== Number(cost.dataset.initialCost)) {
       payload.avg_cost = Number(cost.value);
     }
@@ -1155,8 +1282,12 @@ document.getElementById('form-item').addEventListener('submit', async (e) => {
   const units = Array.from(form.querySelectorAll('.unit-row'), row => ({
     unit_name: row.querySelector('.unit-name').value.trim().toUpperCase(),
     conversion_factor: Number(row.querySelector('.unit-factor').value),
-    sell_price: Number(row.querySelector('.unit-sell-price').value) || 0
+    ...(priced ? { sell_price: Number(row.querySelector('.unit-sell-price').value) || 0 }
+      : { originalUnit: row.dataset.originalUnit })
   }));
+  if (new Set(units.map(u => u.unit_name)).size !== units.length) {
+    return showToast('Nama satuan tidak boleh ganda.', 'error');
+  }
   if (units.some(u => !u.unit_name || !Number.isFinite(u.conversion_factor) || u.conversion_factor <= 1)) {
     return showToast('Periksa nama dan isi satuan sebelum menyimpan.', 'error');
   }
@@ -1164,19 +1295,11 @@ document.getElementById('form-item').addEventListener('submit', async (e) => {
   btn.disabled = true;
   try {
     let savedId = id;
-    let oldUnits = [];
     if (id) {
       const { data, error } = await db.from('items').update(payload)
         .eq('company_id', companyId).eq('id', id).select('id').single();
       if (error) throw error;
       if (data?.id !== id) throw new Error('Barang tidak diperbarui. Satuan tidak diubah.');
-      // Baca versi tersimpan sebelum menghapus, bukan isi modal yang bisa sudah berubah.
-      const previous = await db.from('item_units').select('*').eq('item_id', id);
-      if (previous.error) throw previous.error;
-      if (!Array.isArray(previous.data)) throw new Error('Satuan lama gagal dibaca. Satuan tidak diubah.');
-      oldUnits = previous.data;
-      const { error: deleteError } = await db.from('item_units').delete().eq('item_id', id);
-      if (deleteError) throw new Error('Satuan lama gagal dihapus. ' + deleteError.message);
     } else {
       const { data, error } = await db.from('items').insert([{ ...payload, company_id: companyId }]).select('id').single();
       if (error) throw error;
@@ -1184,25 +1307,8 @@ document.getElementById('form-item').addEventListener('submit', async (e) => {
       if (generation === itemModalGeneration) document.getElementById('item-id').value = savedId;
     }
 
-    if (units.length) {
-      try {
-        const { error } = await db.from('item_units').insert(units.map(u => ({ ...u, item_id: savedId })));
-        if (error) throw error;
-      } catch (err) {
-        let status = 'Periksa satuan dan simpan ulang.';
-        if (oldUnits.length) {
-          try {
-            const restore = await db.from('item_units').insert(oldUnits);
-            if (restore.error) throw restore.error;
-            status = 'Satuan lama berhasil dipulihkan.';
-          } catch (restoreError) {
-            status = 'Pemulihan satuan lama gagal. Periksa data barang segera. ' + restoreError.message;
-          }
-        }
-        throw new Error('Barang tersimpan, tetapi satuan baru gagal disimpan. ' + status + ' ' + err.message);
-      }
-    }
-
+    await saveItemUnits(companyId, savedId, units, priced, id ? initialNames : null);
+    assertActiveCompany(companyId);
     if (generation === itemModalGeneration) closeItemModal();
     showToast('Barang ' + payload.sku + ' dan satuannya berhasil disimpan.');
     await loadAllData();
@@ -1213,9 +1319,80 @@ document.getElementById('form-item').addEventListener('submit', async (e) => {
   }
 });
 
+async function saveItemUnits(companyId, itemId, units, priced, initialNames) {
+  assertActiveCompany(companyId);
+  const scoped = query => query.eq('company_id', companyId).eq('item_id', itemId);
+  const withOwner = unit => ({ ...unit, company_id: companyId, item_id: itemId });
+  let previous = [];
+  if (initialNames) {
+    const result = await scoped(db.from('item_units').select(priced ? '*' : 'unit_name, conversion_factor'));
+    if (result.error) throw result.error;
+    if (!Array.isArray(result.data)) throw new Error('Satuan lama gagal dibaca. Satuan tidak diubah.');
+    previous = result.data;
+    assertActiveCompany(companyId);
+  }
+
+  // Perbarui baris di tempat agar harga tersembunyi tetap utuh, termasuk saat nama satuan diganti.
+  if (!priced) {
+    const remaining = new Map(previous.map(u => [u.unit_name.toUpperCase(), u]));
+    const additions = [];
+    for (const { originalUnit, unit_name, conversion_factor } of units) {
+      const key = (originalUnit || unit_name).toUpperCase();
+      const old = remaining.get(key);
+      if (!old) {
+        additions.push(withOwner({ unit_name, conversion_factor }));
+        continue;
+      }
+      remaining.delete(key);
+      if (old.unit_name === unit_name && Number(old.conversion_factor) === conversion_factor) continue;
+      assertActiveCompany(companyId);
+      const { error } = await scoped(db.from('item_units').update({ unit_name, conversion_factor }))
+        .eq('unit_name', old.unit_name).select('unit_name').single();
+      if (error) throw error;
+    }
+    if (additions.length) {
+      assertActiveCompany(companyId);
+      const { error } = await db.from('item_units').insert(additions);
+      if (error) throw error;
+    }
+    const removed = [...remaining.values()].map(u => u.unit_name).filter(name => initialNames?.has(name));
+    if (removed.length) {
+      assertActiveCompany(companyId);
+      const { error } = await scoped(db.from('item_units').delete()).in('unit_name', removed);
+      if (error) throw error;
+    }
+    return;
+  }
+
+  if (previous.length) {
+    const { error } = await scoped(db.from('item_units').delete());
+    if (error) throw new Error('Satuan lama gagal dihapus. ' + error.message);
+  }
+  if (!units.length) return;
+  try {
+    assertActiveCompany(companyId);
+    const { error } = await db.from('item_units').insert(units.map(withOwner));
+    if (error) throw error;
+  } catch (err) {
+    let status = 'Periksa satuan dan simpan ulang.';
+    if (previous.length) {
+      try {
+        const restore = await db.from('item_units').insert(previous.map(withOwner));
+        if (restore.error) throw restore.error;
+        status = 'Satuan lama berhasil dipulihkan.';
+      } catch (restoreError) {
+        status = 'Pemulihan satuan lama gagal. Periksa data barang segera. ' + restoreError.message;
+      }
+    }
+    throw new Error('Barang tersimpan, tetapi satuan baru gagal disimpan. ' + status + ' ' + err.message);
+  }
+}
+
 async function deleteItem(id, name) {
+  const companyId = requireModuleCompany('items');
+  if (!companyId) return;
   if (!confirm(`Hapus barang "${name}"? Barang yang sudah punya riwayat transaksi tidak bisa dihapus.`)) return;
-  const { error } = await db.from('items').delete().eq('id', id);
+  const { error } = await db.from('items').delete().eq('company_id', companyId).eq('id', id).select('id').single();
   if (error) return showToast('Tidak bisa dihapus (kemungkinan sudah dipakai di transaksi).', 'error');
   showToast('Barang dihapus.');
   await loadAllData();
@@ -1238,7 +1415,7 @@ async function loadStockCard() {
   let data;
   try {
     data = await fetchAllPaged(() => companyRead('transaction_items',
-      'transaction_type, input_qty, input_unit, base_qty, subtotal, transactions(reference_no, transaction_date, partners(name))')
+      `transaction_type, input_qty, input_unit, base_qty, ${canViewPrices() ? 'subtotal,' : ''} transactions(reference_no, transaction_date, partners(name))`)
       .eq('item_id', itemId).order('created_at', { ascending: false }));
     if (request !== stockCardRequest) return;
   } catch (err) {
@@ -1393,9 +1570,11 @@ function renderMasterData() {
 
 document.getElementById('form-category').addEventListener('submit', async (e) => {
   e.preventDefault();
+  const companyId = requireModuleCompany('master');
+  if (!companyId) return;
   const code_prefix = document.getElementById('cat-prefix').value.trim().toUpperCase();
   const name = document.getElementById('cat-name').value.trim();
-  const { error } = await db.from('categories').insert([{ code_prefix, name }]);
+  const { error } = await db.from('categories').insert([{ company_id: companyId, code_prefix, name }]);
   if (error) return showToast(error.message, 'error');
   e.target.reset();
   showToast('Kategori ditambahkan.');
@@ -1403,18 +1582,22 @@ document.getElementById('form-category').addEventListener('submit', async (e) =>
 });
 
 async function deleteCategory(id) {
+  const companyId = requireModuleCompany('master');
+  if (!companyId) return;
   if (!confirm('Hapus kategori ini?')) return;
-  const { error } = await db.from('categories').delete().eq('id', id);
+  const { error } = await db.from('categories').delete().eq('company_id', companyId).eq('id', id).select('id').single();
   if (error) return showToast(error.message, 'error');
   await loadAllData();
 }
 
 document.getElementById('form-partner').addEventListener('submit', async (e) => {
   e.preventDefault();
+  const companyId = requireModuleCompany('master');
+  if (!companyId) return;
   const type = document.getElementById('partner-type').value;
   const name = document.getElementById('partner-name').value.trim();
   const phone = document.getElementById('partner-phone').value.trim();
-  const { error } = await db.from('partners').insert([{ type, name, phone }]);
+  const { error } = await db.from('partners').insert([{ company_id: companyId, type, name, phone }]);
   if (error) return showToast(error.message, 'error');
   e.target.reset();
   showToast('Partner ditambahkan.');
@@ -1422,8 +1605,10 @@ document.getElementById('form-partner').addEventListener('submit', async (e) => 
 });
 
 async function deletePartner(id) {
+  const companyId = requireModuleCompany('master');
+  if (!companyId) return;
   if (!confirm('Hapus partner ini?')) return;
-  const { error } = await db.from('partners').delete().eq('id', id);
+  const { error } = await db.from('partners').delete().eq('company_id', companyId).eq('id', id).select('id').single();
   if (error) return showToast(error.message, 'error');
   await loadAllData();
 }
@@ -1433,9 +1618,12 @@ async function deletePartner(id) {
 // ==========================================
 document.getElementById('form-settings').addEventListener('submit', async (e) => {
   e.preventDefault();
-  if (!isCompanyAdmin()) return showToast('Hanya admin perusahaan yang dapat mengubah pengaturan.', 'error');
+  if (!userCanAccessTab('settings') || !isCompanyAdmin()) return showToast('Hanya admin perusahaan yang dapat mengubah pengaturan.', 'error');
   const companyId = requireCompanyId();
-  if (!companyId || state.company?.id !== companyId) return;
+  const version = loginVersion;
+  if (!companyId || state.driveConfig?.company_id !== companyId) {
+    return showToast('Konfigurasi perusahaan belum termuat. Muat ulang sebelum menyimpan.', 'error');
+  }
   const btn = e.currentTarget.querySelector('[type="submit"]');
   if (btn.disabled) return;
   const payload = {
@@ -1447,7 +1635,7 @@ document.getElementById('form-settings').addEventListener('submit', async (e) =>
       admin_wa: document.getElementById('set-admin-wa').value.trim()
     },
     integrations: {
-      ...state.company.integrations,
+      ...state.driveConfig.integrations,
       supply_drive_webhook: document.getElementById('set-gdrive-url').value.trim(),
       supply_drive_secret: document.getElementById('set-gdrive-key').value.trim()
     }
@@ -1460,8 +1648,10 @@ document.getElementById('form-settings').addEventListener('submit', async (e) =>
     if (data?.length !== 1 || data[0].id !== companyId) {
       throw new Error('Tidak ada perusahaan yang diperbarui. Periksa izin admin.');
     }
-    if (getActiveCompanyId() !== companyId) return;
-    state.company = data[0];
+    if (version !== loginVersion || getActiveCompanyId() !== companyId) return;
+    const { integrations, ...company } = data[0];
+    state.company = company;
+    state.driveConfig = { company_id: companyId, integrations: integrations || {} };
     applyWhiteLabel();
     showToast('Pengaturan perusahaan berhasil disimpan.');
   } catch (err) {
@@ -1475,8 +1665,14 @@ document.getElementById('form-settings').addEventListener('submit', async (e) =>
 // 7. IMPORT MASSAL MASTER BARANG (EXCEL / CSV)
 // ==========================================
 let pendingImportRows = [];
+let importVersion = 0;
+let importCompanyId = null;
 
 function openImportModal() {
+  importVersion++;
+  importCompanyId = requireModuleCompany('items');
+  if (!importCompanyId) return;
+  document.getElementById('import-price-warning').classList.toggle('hidden', canViewPrices());
   pendingImportRows = [];
   reportImportErrors('item-import-errors', []);
   document.getElementById('import-file-input').value = '';
@@ -1488,6 +1684,8 @@ function openImportModal() {
 }
 
 function closeImportModal() {
+  importVersion++;
+  importCompanyId = null;
   document.getElementById('modal-import-items').classList.add('hidden');
 }
 
@@ -1564,6 +1762,10 @@ function reportImportErrors(id, errors) {
 }
 
 function handleImportFile(event) {
+  if (!importCompanyId || importCompanyId !== getActiveCompanyId()) return;
+  const version = ++importVersion;
+  const priced = canViewPrices();
+  document.getElementById('import-price-warning').classList.toggle('hidden', priced);
   const file = event.target.files[0];
   if (!file) return;
   pendingImportRows = [];
@@ -1573,6 +1775,7 @@ function handleImportFile(event) {
 
   const reader = new FileReader();
   reader.onload = (e) => {
+    if (version !== importVersion || importCompanyId !== getActiveCompanyId()) return;
     try {
       const data = new Uint8Array(e.target.result);
       const workbook = XLSX.read(data, { type: 'array', raw: true });
@@ -1597,11 +1800,11 @@ function handleImportFile(event) {
           base_unit: String(r.SATUAN_TERKECIL || r.SATUAN || 'PCS').trim().toUpperCase() || 'PCS',
           min_stock: read('STOK_MIN', r.STOK_MIN ?? r.MIN_STOCK) ?? 0,
           location: String(r.LOKASI || '').trim(),
-          avg_cost: read('HPP_MODAL', r.HPP_MODAL ?? r.HPP ?? r.MODAL),
-          default_sell_price: read('HARGA_JUAL', r.HARGA_JUAL ?? r.HARGA_JUAL_STANDAR),
+          avg_cost: priced ? read('HPP_MODAL', r.HPP_MODAL ?? r.HPP ?? r.MODAL) : null,
+          default_sell_price: priced ? read('HARGA_JUAL', r.HARGA_JUAL ?? r.HARGA_JUAL_STANDAR) : null,
           big_unit: String(r.SATUAN_BESAR || '').trim().toUpperCase(),
           big_factor: read('ISI_SATUAN_BESAR', r.ISI_SATUAN_BESAR ?? r.ISI_PER_SATUAN) ?? 0,
-          big_sell_price: read('HARGA_JUAL_SATUAN_BESAR', r.HARGA_JUAL_SATUAN_BESAR ?? r.HARGA_GROSIR ?? r.HARGA_SATUAN_BESAR)
+          big_sell_price: priced ? read('HARGA_JUAL_SATUAN_BESAR', r.HARGA_JUAL_SATUAN_BESAR ?? r.HARGA_GROSIR ?? r.HARGA_SATUAN_BESAR) : null
         };
         if (before === errors.length) skuMap.set(sku, item);
       });
@@ -1648,88 +1851,96 @@ function handleImportFile(event) {
 }
 
 async function executeBulkImport() {
-  if (pendingImportRows.length === 0) return;
   const btn = document.getElementById('btn-run-import');
+  const companyId = requireModuleCompany('items');
+  if (!companyId || btn.disabled || !pendingImportRows.length) return;
+  if (companyId !== importCompanyId) return showToast('Pilih ulang file untuk perusahaan aktif.', 'error');
+  const version = importVersion;
+  const rows = pendingImportRows.slice();
+  const priced = canViewPrices();
+  const check = () => {
+    assertActiveCompany(companyId);
+    if (version !== importVersion || !userCanAccessTab('items') || (priced && !canViewPrices())) {
+      throw new Error('Sesi impor berubah. Periksa hasil sebelum melanjutkan.');
+    }
+  };
   btn.disabled = true;
-  btn.textContent = 'Mengimport data...';
-
+  btn.textContent = 'Mengimpor data...';
   try {
-    const existingCatMap = new Map(state.categories.map(c => [c.name.toLowerCase(), c.id]));
-    const existingItemsMap = new Map(state.items.map(i => [i.sku.toUpperCase(), i]));
-    const newCategories = [];
-    const seenNewCats = new Set();
-
-    pendingImportRows.forEach(r => {
-      if (r.categoryName) {
-        const key = r.categoryName.toLowerCase();
-        if (!existingCatMap.has(key) && !seenNewCats.has(key)) {
-          seenNewCats.add(key);
-          const prefix = r.sku.includes('-') ? r.sku.split('-')[0].substring(0, 5) : r.categoryName.substring(0, 3).toUpperCase();
-          newCategories.push({ name: r.categoryName, code_prefix: prefix });
-        }
-      }
-    });
-
-    if (newCategories.length > 0) {
-      const { data: insertedCats, error: catErr } = await db.from('categories').insert(newCategories).select();
-      if (catErr) throw catErr;
-      (insertedCats || []).forEach(c => existingCatMap.set(c.name.toLowerCase(), c.id));
+    const [existing, categories] = await Promise.all([
+      fetchAllPaged(() => companyRead('items', 'id, sku, category_id').order('sku')),
+      fetchAllPaged(() => companyRead('categories', 'id, name').order('name'))
+    ]);
+    check();
+    const bySku = new Map(existing.map(i => [i.sku.trim().toUpperCase(), i]));
+    const categoryIds = new Map(categories.map(c => [c.name.toLowerCase(), c.id]));
+    const newCategories = new Map();
+    for (const row of rows) {
+      const key = row.categoryName.toLowerCase();
+      if (!key || categoryIds.has(key)) continue;
+      const prefix = row.sku.includes('-') ? row.sku.split('-')[0].slice(0, 5) : row.categoryName.slice(0, 3).toUpperCase();
+      newCategories.set(key, { company_id: companyId, name: row.categoryName, code_prefix: prefix });
     }
 
-    const itemsPayload = pendingImportRows.map(r => {
-      const existing = existingItemsMap.get(r.sku);
-      return {
-        sku: r.sku,
-        name: r.name,
-        category_id: r.categoryName ? (existingCatMap.get(r.categoryName.toLowerCase()) || null) : (existing?.category_id || null),
-        base_unit: r.base_unit,
-        min_stock: r.min_stock,
-        location: r.location,
-        avg_cost: r.avg_cost !== null ? r.avg_cost : (Number(existing?.avg_cost) || 0),
-        default_sell_price: r.default_sell_price !== null ? r.default_sell_price : (Number(existing?.default_sell_price) || 0)
+    async function insertBatches(table, records, columns, remember) {
+      for (let i = 0; i < records.length; i += 100) {
+        check();
+        const chunk = records.slice(i, i + 100);
+        const { data, error } = await db.from(table).insert(chunk).select(columns);
+        if (error) throw error;
+        if (data?.length !== chunk.length) throw new Error('Server tidak mengembalikan semua baris tersimpan.');
+        data.forEach(remember);
+      }
+    }
+    await insertBatches('categories', [...newCategories.values()], 'id, name',
+      c => categoryIds.set(c.name.toLowerCase(), c.id));
+
+    const additions = [];
+    for (const r of rows) {
+      const old = bySku.get(r.sku);
+      const values = {
+        sku: r.sku, name: r.name, base_unit: r.base_unit, min_stock: r.min_stock, location: r.location,
+        category_id: categoryIds.get(r.categoryName.toLowerCase()) || old?.category_id || null
       };
-    });
-
-    const savedItemsMap = new Map();
-    for (let i = 0; i < itemsPayload.length; i += 100) {
-      const chunk = itemsPayload.slice(i, i + 100);
-      const { data: savedChunk, error: itemErr } = await db
-        .from('items')
-        .upsert(chunk, { onConflict: 'sku' })
-        .select('id, sku');
-      if (itemErr) throw itemErr;
-      (savedChunk || []).forEach(it => savedItemsMap.set(it.sku, it.id));
-    }
-
-    const unitsMap = new Map();
-    pendingImportRows.forEach(r => {
-      const itemId = savedItemsMap.get(r.sku);
-      if (itemId && r.big_unit && r.big_factor > 1 && r.big_unit !== r.base_unit) {
-        const existingItem = existingItemsMap.get(r.sku);
-        const existingUnit = (existingItem?.item_units || []).find(u => u.unit_name.toUpperCase() === r.big_unit);
-        unitsMap.set(`${itemId}|${r.big_unit}`, {
-          item_id: itemId,
-          unit_name: r.big_unit,
-          conversion_factor: r.big_factor,
-          sell_price: r.big_sell_price !== null ? r.big_sell_price : (Number(existingUnit?.sell_price) || 0)
-        });
+      if (priced && r.avg_cost != null) values.avg_cost = r.avg_cost;
+      if (priced && r.default_sell_price != null) values.default_sell_price = r.default_sell_price;
+      if (!old) {
+        additions.push({ company_id: companyId, ...values });
+        continue;
       }
-    });
-
-    const unitsPayload = Array.from(unitsMap.values());
-    for (let i = 0; i < unitsPayload.length; i += 100) {
-      const chunk = unitsPayload.slice(i, i + 100);
-      const { error: uErr } = await db
-        .from('item_units')
-        .upsert(chunk, { onConflict: 'item_id,unit_name' });
-      if (uErr) throw uErr;
+      check();
+      const { error } = await db.from('items').update(values)
+        .eq('company_id', companyId).eq('id', old.id).select('id').single();
+      if (error) throw error;
     }
+    // SKU yang berbenturan dengan constraint global harus gagal, tanpa mengubah pemilik SKU.
+    await insertBatches('items', additions, 'id, sku', item => bySku.set(item.sku.trim().toUpperCase(), item));
 
+    const units = [];
+    for (const r of rows) {
+      if (!r.big_unit || r.big_factor <= 1 || r.big_unit === r.base_unit) continue;
+      const unit = { company_id: companyId, item_id: bySku.get(r.sku).id,
+        unit_name: r.big_unit, conversion_factor: r.big_factor };
+      if (priced && r.big_sell_price != null) unit.sell_price = r.big_sell_price;
+      units.push(unit);
+    }
+    // PostgREST menyamakan kolom satu batch. Pisahkan unit tanpa harga agar tidak menulis null.
+    for (const withPrice of [false, true]) {
+      const batch = units.filter(unit => Object.hasOwn(unit, 'sell_price') === withPrice);
+      for (let i = 0; i < batch.length; i += 100) {
+        check();
+        const { error } = await db.from('item_units')
+          .upsert(batch.slice(i, i + 100), { onConflict: 'item_id,unit_name' });
+        if (error) throw error;
+      }
+    }
+    check();
     closeImportModal();
-    showToast(`Berhasil mengimport ${pendingImportRows.length} barang beserta data harganya!`);
+    showToast(`Berhasil mengimpor ${rows.length} barang.${priced ? '' : ' Kolom harga diabaikan sesuai izin.'}`);
     await loadAllData();
   } catch (err) {
-    showToast('Gagal import: ' + err.message, 'error');
+    if (version !== importVersion) return;
+    showToast('Gagal impor. Periksa baris yang sudah tersimpan. ' + err.message, 'error');
     btn.disabled = false;
     btn.textContent = 'Mulai Import ke Database';
   }
@@ -1771,7 +1982,8 @@ async function loadRecapData() {
 
   try {
     const data = await fetchAllPaged(() => filterMonth(companyRead('transaction_items',
-      'transaction_type, item_id, base_qty, subtotal, items(sku, name, base_unit, avg_cost), transactions!inner(id, transaction_date, partner_id, partners(name))')
+      `transaction_type, item_id, base_qty, ${canViewPrices() ? 'subtotal,' : ''}
+       items(sku, name, base_unit${canViewPrices() ? ', avg_cost' : ''}), transactions!inner(id, transaction_date, partner_id, partners(name))`)
       .in('transaction_type', ['IN', 'OUT']), mode === 'MONTH' ? monthVal : '', 'transactions.transaction_date')
       .order('created_at'));
     if (request !== recapRequest) return;
@@ -1947,6 +2159,7 @@ let priceAnalysisList = [];
 
 let analysisRequest = 0;
 async function loadPriceAnalysis() {
+  if (!userCanAccessTab('prices')) return;
   const request = ++analysisRequest;
   priceAnalysisList = [];
   const tbody = document.getElementById('price-analysis-body');
@@ -2235,6 +2448,7 @@ function populatePricingDropdowns() {
 }
 
 function loadPricingAndProfit() {
+  if (!userCanAccessTab('pricing')) return;
   populatePricingDropdowns();
   renderPartnerPricesTable();
   loadProfitAnalysis();
@@ -2271,19 +2485,22 @@ function onPartnerPriceItemChange() {
 
 document.getElementById('form-partner-price')?.addEventListener('submit', async (e) => {
   e.preventDefault();
+  const companyId = requireModuleCompany('pricing');
+  if (!companyId) return;
   const partner_id = document.getElementById('pp-partner').value;
   const item_id = document.getElementById('pp-item').value;
   const unit_name = document.getElementById('pp-unit')?.value;
   const custom_price = Number(document.getElementById('pp-custom-price').value);
   const notes = document.getElementById('pp-notes').value.trim();
 
-  if (!partner_id || !item_id || !unit_name || isNaN(custom_price) || custom_price < 0) {
+  if (!state.partners.some(p => p.id === partner_id) || !state.items.some(i => i.id === item_id) ||
+      !unit_name || !Number.isFinite(custom_price) || custom_price < 0) {
     return showToast('Lengkapi Customer, Barang, Satuan, dan Harga Khusus.', 'error');
   }
 
   const { error } = await db
     .from('partner_prices')
-    .upsert([{ partner_id, item_id, unit_name, custom_price, notes, updated_at: new Date().toISOString() }], { onConflict: 'partner_id,item_id,unit_name' });
+    .upsert([{ company_id: companyId, partner_id, item_id, unit_name, custom_price, notes, updated_at: new Date().toISOString() }], { onConflict: 'partner_id,item_id,unit_name' });
 
   if (error) return showToast('Gagal menyimpan harga khusus: ' + error.message, 'error');
 
@@ -2348,8 +2565,10 @@ function renderPartnerPricesTable() {
 }
 
 async function deletePartnerPrice(id) {
+  const companyId = requireModuleCompany('pricing');
+  if (!companyId) return;
   if (!confirm('Hapus harga khusus ini? Transaksi berikutnya akan kembali ke harga standar.')) return;
-  const { error } = await db.from('partner_prices').delete().eq('id', id);
+  const { error } = await db.from('partner_prices').delete().eq('company_id', companyId).eq('id', id).select('id').single();
   if (error) return showToast(error.message, 'error');
   showToast('Harga khusus dihapus.');
   await loadAllData();
@@ -2368,6 +2587,7 @@ function historicalCost(detail) {
 
 let profitRequest = 0;
 async function loadProfitAnalysis() {
+  if (!userCanAccessTab('pricing')) return;
   const request = ++profitRequest;
   profitState = { byItem: [], byPartner: [] };
   const monthInput = document.getElementById('profit-month');
@@ -2557,6 +2777,7 @@ function saveSODraftMeta() {
 }
 
 function loadStockOpname() {
+  if (!userCanAccessTab('stockopname')) return;
   loadSODraftFromStorage();
 
   const catSelect = document.getElementById('so-filter-cat');
@@ -2894,7 +3115,7 @@ function exportSOReconcileCSV() {
 }
 
 async function finalizeStockOpname() {
-  const companyId = requireCompanyId();
+  const companyId = requireModuleCompany('stockopname');
   if (!companyId) return;
   const draftKey = getSODraftKey();
   if (!draftKey || draftKey !== soDraftOwner) {
@@ -2929,6 +3150,7 @@ async function finalizeStockOpname() {
   if (!ok) return;
 
   const btn = document.getElementById('btn-so-finalize');
+  if (btn.disabled) return;
   btn.disabled = true;
   btn.textContent = 'Menyimpan SO...';
 
@@ -2937,6 +3159,21 @@ async function finalizeStockOpname() {
     const notes = (document.getElementById('so-notes').value || '').trim() || 'Penyesuaian Hasil Stock Opname';
     const refNo = generateRefNo('ADJUSTMENT').replace('ADJ-', 'SO-');
 
+    if (!canViewPrices()) {
+      for (let start = 0; start < adjustments.length; start += 100) {
+        assertActiveCompany(companyId);
+        const batch = adjustments.slice(start, start + 100);
+        const costs = await fetchAllPaged(() => companyRead('items', 'id, avg_cost').in('id', batch.map(a => a.item.id)));
+        for (const adjustment of batch) {
+          const stored = costs.find(row => row.id === adjustment.item.id);
+          if (!stored) throw new Error('Barang Stock Opname tidak ditemukan.');
+          adjustment.cost = Number(stored.avg_cost) || 0;
+        }
+      }
+    }
+    if (draftKey !== getSODraftKey() || !userCanAccessTab('stockopname')) {
+      throw new Error('Akses atau perusahaan Stock Opname berubah.');
+    }
     const { error } = await db.rpc('supply_create_transaction', {
       p_company_id: companyId, p_reference_no: refNo, p_transaction_date: txDate,
       p_type: 'ADJUSTMENT', p_partner_id: null, p_notes: notes, p_receipt_url: null,
@@ -3242,7 +3479,8 @@ function ensureCommandPaletteDOM() {
 }
 
 function openCommandPalette() {
-  if (document.getElementById('app-screen')?.classList.contains('hidden')) return;
+  if (document.getElementById('app-screen')?.classList.contains('hidden') ||
+      !ALL_TABS_META.some(tab => userCanAccessTab(tab.id))) return;
   ensureCommandPaletteDOM();
   const palette = document.getElementById('cmd-palette');
   const input = document.getElementById('cmd-search-input');
@@ -3260,26 +3498,20 @@ function closeCommandPalette() {
 function buildCommandList(query) {
   const q = (query || '').trim().toLowerCase();
 
-  const navItems = [
-    { group: 'Navigasi Cepat', label: '01 / Dashboard', meta: 'Ringkasan & Grafik', run: () => { switchTab('dashboard'); closeCommandPalette(); } },
-    { group: 'Navigasi Cepat', label: '02 / Transaksi & Nota', meta: 'Masuk, Keluar, Opname', run: () => { switchTab('transactions'); closeCommandPalette(); } },
-    { group: 'Navigasi Cepat', label: '03 / Master Barang', meta: 'Kelola SKU & Satuan', run: () => { switchTab('items'); closeCommandPalette(); } },
-    { group: 'Navigasi Cepat', label: '04 / Stock Opname', meta: 'Blind Count & Draft', run: () => { switchTab('stockopname'); loadStockOpname(); closeCommandPalette(); } },
-    { group: 'Navigasi Cepat', label: '05 / Kartu Stok & Arsip', meta: 'Mutasi & Foto Nota', run: () => { switchTab('reports'); closeCommandPalette(); } },
-    { group: 'Navigasi Cepat', label: '06 / Rekap Divisi & Supplier', meta: 'Belanja & Pemakaian', run: () => { switchTab('recap'); loadRecapData(); closeCommandPalette(); } },
-    { group: 'Navigasi Cepat', label: '07 / Analisa Harga', meta: 'Bandingkan Supplier', run: () => { switchTab('prices'); loadPriceAnalysis(); closeCommandPalette(); } },
-    { group: 'Navigasi Cepat', label: '08 / Harga & Laba', meta: 'Kontrak & Margin', run: () => { switchTab('pricing'); loadPricingAndProfit(); closeCommandPalette(); } },
-    { group: 'Navigasi Cepat', label: '09 / Kategori & Partner', meta: 'Master Relasi', run: () => { switchTab('master'); closeCommandPalette(); } },
-    { group: 'Navigasi Cepat', label: '10 / Pengaturan', meta: 'White-Label & Drive', run: () => { switchTab('settings'); closeCommandPalette(); } }
-  ];
+  const tabs = ALL_TABS_META.filter(tab => userCanAccessTab(tab.id));
+  if (!tabs.length) return [];
+  const navItems = tabs.map(tab => ({
+    group: 'Navigasi Cepat', label: tab.label, meta: tab.meta,
+    run: () => { switchTab(tab.id); closeCommandPalette(); }
+  }));
 
   const quickActions = [
-    { group: 'Aksi Cepat', label: '+ Tambah Barang Baru', meta: 'Modal Master', run: () => { switchTab('items'); openItemModal(); closeCommandPalette(); } },
-    { group: 'Aksi Cepat', label: '↑ Import Massal Master Barang', meta: 'Excel / CSV', run: () => { switchTab('items'); openImportModal(); closeCommandPalette(); } },
+    { group: 'Aksi Cepat', tab: 'items', label: '+ Tambah Barang Baru', meta: 'Modal Master', run: () => { switchTab('items'); openItemModal(); closeCommandPalette(); } },
+    { group: 'Aksi Cepat', tab: 'items', label: '↑ Import Massal Master Barang', meta: 'Excel / CSV', run: () => { switchTab('items'); openImportModal(); closeCommandPalette(); } },
     { group: 'Aksi Cepat', label: '◐ Ganti Light / Dark Mode', meta: 'Tema UI', run: () => { toggleDarkMode(); closeCommandPalette(); } }
   ];
 
-  const stockMatches = q
+  const stockMatches = q && userCanAccessTab('reports')
     ? (state.items || [])
         .filter(i => i.name.toLowerCase().includes(q) || i.sku.toLowerCase().includes(q))
         .slice(0, 6)
@@ -3296,7 +3528,7 @@ function buildCommandList(query) {
         }))
     : [];
 
-  const all = [...navItems, ...quickActions, ...stockMatches];
+  const all = [...navItems, ...quickActions.filter(a => !a.tab || userCanAccessTab(a.tab)), ...stockMatches];
   if (!q) return all;
 
   return all.filter(item =>
@@ -3362,16 +3594,16 @@ injectSidebarIcons();
 // 14. MANAJEMEN AKUN, REGISTRASI & RBAC
 // ==========================================
 const ALL_TABS_META = [
-  { id: 'dashboard', label: '01 Dashboard' },
-  { id: 'transactions', label: '02 Transaksi' },
-  { id: 'items', label: '03 Master Barang' },
-  { id: 'stockopname', label: '04 Stock Opname' },
-  { id: 'reports', label: '05 Kartu Stok' },
-  { id: 'recap', label: '06 Rekap Divisi' },
-  { id: 'prices', label: '07 Analisa Harga' },
-  { id: 'pricing', label: '08 Harga & Laba' },
-  { id: 'master', label: '09 Kategori & Partner' },
-  { id: 'settings', label: '10 Pengaturan' }
+  { id: 'dashboard', label: '01 Dashboard', meta: 'Ringkasan & Grafik' },
+  { id: 'transactions', label: '02 Transaksi', meta: 'Masuk, Keluar, Opname' },
+  { id: 'items', label: '03 Master Barang', meta: 'Kelola SKU & Satuan' },
+  { id: 'stockopname', label: '04 Stock Opname', meta: 'Blind Count & Draft' },
+  { id: 'reports', label: '05 Kartu Stok', meta: 'Mutasi & Foto Nota' },
+  { id: 'recap', label: '06 Rekap Divisi', meta: 'Belanja & Pemakaian' },
+  { id: 'prices', label: '07 Analisa Harga', meta: 'Bandingkan Supplier' },
+  { id: 'pricing', label: '08 Harga & Laba', meta: 'Kontrak & Margin' },
+  { id: 'master', label: '09 Kategori & Partner', meta: 'Master Relasi' },
+  { id: 'settings', label: '10 Pengaturan', meta: 'White-Label & Drive' }
 ];
 
 function openRegisterModal() {
@@ -3414,47 +3646,39 @@ async function handleRegister(e) {
 
 function userCanAccessTab(tabId) {
   const p = state.profile;
-  if (!p) return false;
-  if (p.is_super_admin) return true;
+  if (!getActiveCompanyId() || p?.is_active !== true || !ALL_TABS_META.some(t => t.id === tabId)) return false;
+  if (!supplyTabAllowed(tabId)) return false;
+  if (tabId === 'settings' && !isCompanyAdmin()) return false;
   if (!canViewPrices() && (tabId === 'prices' || tabId === 'pricing')) return false;
-  return Array.isArray(p.allowed_tabs) && p.allowed_tabs.includes(tabId);
+  return Array.isArray(p.allowed_tabs) ? p.allowed_tabs.includes(tabId) : p.is_super_admin === true;
 }
 
 function applyUserPermissions() {
-  const p = state.profile;
-  if (!p) return;
-
   document.body.classList.toggle('hide-prices', !canViewPrices());
   document.body.classList.toggle('no-delete-tx', !canDeleteTransaction());
-
-  // Sembunyikan menu sidebar yang tidak diizinkan
   document.querySelectorAll('.nav-btn[data-tab]').forEach(btn => {
-    const allowed = userCanAccessTab(btn.dataset.tab);
-    btn.classList.toggle('hidden', !allowed);
+    btn.classList.toggle('hidden', !userCanAccessTab(btn.dataset.tab));
   });
-
-  // Tampilkan panel Manajemen Akun hanya untuk Super Admin
-  const adminSec = document.getElementById('admin-users-section');
-  if (adminSec) {
-    adminSec.classList.toggle('hidden', !p.is_super_admin);
-    if (p.is_super_admin) loadUserManagement();
-  }
-
-  // Pindahkan ke tab pertama yang diizinkan jika dashboard tidak diizinkan
-  if (!userCanAccessTab('dashboard')) {
-    const firstAllowed = ALL_TABS_META.find(t => userCanAccessTab(t.id));
-    if (firstAllowed) switchTab(firstAllowed.id);
-  }
+  document.querySelectorAll('[data-requires-tab]').forEach(el => {
+    el.hidden = !userCanAccessTab(el.dataset.requiresTab);
+  });
+  document.getElementById('admin-users-section').classList.toggle('hidden', !state.profile?.is_super_admin);
+  const adjustment = document.querySelector('#tx-type option[value="ADJUSTMENT"]');
+  adjustment.hidden = adjustment.disabled = !userCanAccessTab('stockopname');
+  if (adjustment.disabled && adjustment.selected) document.getElementById('tx-type').value = 'IN';
+  toggleARFormBox();
 }
 
 async function loadUserManagement() {
   const container = document.getElementById('admin-users-list');
-  if (!container || !state.profile?.is_super_admin) return;
+  if (!container || !state.profile?.is_super_admin || !userCanAccessTab('settings')) return;
+  const version = loginVersion;
 
   const { data: users, error } = await db
     .from('user_profiles')
     .select('*')
     .order('created_at', { ascending: true });
+  if (version !== loginVersion) return;
 
   if (error) {
     container.innerHTML = `<p class="text-xs font-mono text-swiss-red">Gagal memuat: ${escapeHtml(error.message)}</p>`;
@@ -3527,6 +3751,7 @@ async function loadUserManagement() {
 }
 
 async function saveUserPermissions(userId) {
+  if (!state.profile?.is_super_admin || !userCanAccessTab('settings')) return;
   const card = document.querySelector(`[data-user-card="${CSS.escape(userId)}"]`);
   if (!card) return;
 
@@ -3550,59 +3775,6 @@ async function saveUserPermissions(userId) {
   loadUserManagement();
 }
 
-// Guard showApp: Cek status aktif & muat profil izin dari Supabase
-const _origShowAppRBAC = showApp;
-showApp = async function (...args) {
-  const activeUser = state.user;
-  if (!activeUser) return;
-
-  const { data: profile, error } = await db
-    .from('user_profiles')
-    .select('*')
-    .eq('id', activeUser.id)
-    .maybeSingle();
-
-  // Penolakan akses Supply tidak boleh mengakhiri sesi portal lain.
-  if (error || !profile || !profile.is_active) {
-    showSupplyBlockedOverlay('Akses Supply Dibatasi', error
-      ? 'Gagal memuat profil. Muat ulang halaman untuk mencoba lagi.'
-      : 'Akun Anda belum aktif / menunggu persetujuan Admin.');
-    return;
-  }
-
-  state.profile = profile;
-  await _origShowAppRBAC(...args);
-  applyUserPermissions();
-};
-
-// Guard switchTab: Blokir pindah tab lewat Console/Inspect Element
-const _origSwitchTabRBAC = switchTab;
-switchTab = function (tabId) {
-  if (state.profile && !userCanAccessTab(tabId)) {
-    showToast('Anda tidak memiliki izin mengakses menu tersebut.', 'error');
-    return;
-  }
-  _origSwitchTabRBAC(tabId);
-};
-
-// Guard Command Palette (Ctrl+K): Sembunyikan menu yang tidak diizinkan
-if (typeof buildCommandList === 'function') {
-  const _origBuildCmdRBAC = buildCommandList;
-  buildCommandList = function (query) {
-    const list = _origBuildCmdRBAC(query);
-    if (!state.profile || state.profile.is_super_admin) return list;
-    return list.filter(item => {
-      if (item.group === 'Navigasi Cepat') {
-        const match = ALL_TABS_META.find(t => item.label.startsWith(t.label.substring(0, 2)));
-        return match ? userCanAccessTab(match.id) : true;
-      }
-      if (item.label.includes('Tambah Barang') || item.label.includes('Import Massal')) {
-        return userCanAccessTab('items');
-      }
-      return true;
-    });
-  };
-}
 // ==========================================
 // 15. SEARCHABLE DROPDOWN UNTUK PILIH BARANG
 // ==========================================
@@ -3867,7 +4039,7 @@ const AR_PAGE_SIZE = 200;
 let arCurrentTxId = null;
 
 function arCanAccess() {
-  return canViewPrices();
+  return supplyHasFeature('supply_piutang') && canViewPrices();
 }
 
 function arFmtRp(val) {
@@ -3889,6 +4061,13 @@ function arGetCustomer(tx) {
 function setPaymentFields(tx = {}) {
   const status = document.getElementById('tx-ar-status');
   if (!status) return;
+  if (!arCanAccess()) {
+    status.disabled = true;
+    status.value = 'PAID';
+    document.getElementById('tx-ar-due-date').value = '';
+    document.getElementById('tx-ar-partial').textContent = '';
+    return;
+  }
   const partial = tx.payment_status === 'PARTIAL';
   status.disabled = partial;
   status.value = partial ? 'PARTIAL' : tx.payment_status === 'PAID' ? 'PAID' : 'UNPAID';
@@ -3976,7 +4155,7 @@ async function getARPage(companyId, offset) {
 }
 
 async function loadARData(offset = 0) {
-  if (!arCanAccess()) return false;
+  if (!arCanAccess() || !(userCanAccessTab('recap') || userCanAccessTab('dashboard'))) return false;
   const companyId = requireCompanyId();
   if (!companyId) return false;
   const request = ++arRequest;
@@ -4001,7 +4180,7 @@ async function loadARData(offset = 0) {
 
 // 4) Kartu KPI Piutang di Dashboard
 function renderARKpiCard() {
-  if (!arCanAccess()) return;
+  if (!arCanAccess() || !userCanAccessTab('dashboard')) return;
   const dash = document.getElementById('tab-dashboard');
   if (!dash) return;
 
@@ -4104,7 +4283,7 @@ function ensureARPanelDOM() {
 }
 
 function renderARPanel() {
-  if (!arCanAccess()) return;
+  if (!arCanAccess() || !userCanAccessTab('recap')) return;
   ensureARPanelDOM();
   const pages = document.getElementById('ar-pages');
   if (pages) {
@@ -4444,20 +4623,6 @@ async function exportARCSV() {
   downloadCSV(`Rekap_Piutang_ATK_${getLocalDateString()}.csv`, [header, ...rows]);
 }
 
-// 7) Integrasi otomatis saat login & pindah tab
-const _origShowAppAR = showApp;
-showApp = async function (...args) {
-  await _origShowAppAR(...args);
-  injectARFormControls();
-  if (arCanAccess()) await loadARData();
-};
-
-const _origSwitchTabAR = switchTab;
-switchTab = function (tabId) {
-  _origSwitchTabAR(tabId);
-  if (tabId === 'transactions') injectARFormControls();
-  if (tabId === 'recap' && arCanAccess()) loadARData();
-};
 // ==========================================
 // 17. VEROPSA SUPPLY — MULTI-TENANT, BRANDING & FEATURE FLAGS (2 LAPIS)
 // ==========================================
@@ -4470,7 +4635,7 @@ const SUPPLY_TAB_FLAGS = {
 };
 
 function supplyHasFeature(flagKey) {
-  if (!state.company) return true;
+  if (!state.company) return false;
   const f = state.company.features || {};
   if (flagKey === 'supply_katalog_publik') {
     return Boolean(f.supply_katalog_publik ?? f.supply_public_catalog);
@@ -4491,20 +4656,17 @@ function applySupplyBranding(company) {
   if (!company) return;
   const b = company.branding || {};
   const f = company.features || {};
-  const integ = company.integrations || {};
   const isWhiteLabel = Boolean(f.custom_whitelabel);
   const primary = b.primary_color || '#EA580C';
   const name = b.company_name || company.slug || 'Veropsa Supply';
   const subtitle = b.app_subtitle || 'Manajemen Stok & Operasional';
 
-  // Sinkronkan ke state.settings agar applyWhiteLabel() & upload Drive ikut data companies
+  // Branding publik tidak pernah mengisi konfigurasi Drive.
   state.settings = {
     company_name: name,
     subtitle,
     address: b.address || '',
-    admin_wa: b.admin_wa || '',
-    gdrive_script_url: integ.supply_drive_webhook || '',
-    gdrive_secret_key: integ.supply_drive_secret || ''
+    admin_wa: b.admin_wa || ''
   };
 
   // Warna aksen dinamis dari companies.branding.primary_color
@@ -4561,178 +4723,164 @@ function showSupplyBlockedOverlay(title, message) {
   `;
 }
 
-// Lapis 1: Sembunyikan menu & widget berdasarkan saklar companies.features
-function applySupplyFeatureFlagsUI() {
-  if (!state.company) return;
-
-  document.querySelectorAll('.nav-btn[data-tab]').forEach(btn => {
-    const tabId = btn.dataset.tab;
-    const allowed = supplyTabAllowed(tabId) && (state.profile ? userCanAccessTab(tabId) : true);
-    btn.classList.toggle('hidden', !allowed);
-  });
-
-  // Jika tab yang sedang terbuka ternyata dimatikan, paksa pindah ke Dashboard
-  Object.keys(SUPPLY_TAB_FLAGS).forEach(tabId => {
-    if (!supplyTabAllowed(tabId)) {
-      const sec = document.getElementById(`tab-${tabId}`);
-      if (sec && !sec.classList.contains('hidden')) {
-        switchTab('dashboard');
-      }
-    }
-  });
-
-  // Modul Piutang (supply_piutang)
-  const piutangOn = supplyHasFeature('supply_piutang');
-  ['kpi-ar-card', 'ar-panel-section', 'tx-ar-box'].forEach(id => {
-    const el = document.getElementById(id);
-    if (el && !piutangOn) el.classList.add('hidden');
-  });
-}
-
-// Preload branding di layar login hanya jika ada ?c=slug atau custom domain (bukan default vercel.app)
+// Data publik hanya dipakai untuk tampilan login dan pencocokan domain.
 async function preloadSupplyBranding() {
+  const host = location.hostname.toLowerCase();
+  const custom = host && !host.endsWith('.vercel.app') && !['localhost', '127.0.0.1'].includes(host);
+  if (loginSlug === '' || (!loginSlug && !custom)) return null;
   try {
-    const params = new URLSearchParams(window.location.search);
-    const slugParam = params.get('c') || params.get('company') || null;
-    const host = (window.location.hostname || '').toLowerCase();
-    const isCustomDomain = host && !host.endsWith('.vercel.app') && host !== 'localhost' && host !== '127.0.0.1';
-
-    if (!slugParam && !isCustomDomain) return;
-
-    const { data } = await db.rpc('veropsa_resolve_company', {
-      p_slug: slugParam,
-      p_domain: isCustomDomain ? host : null
+    const { data, error } = await db.rpc('veropsa_resolve_company', {
+      p_slug: loginSlug, p_domain: custom ? host : null
     });
-    const comp = Array.isArray(data) ? data[0] : data;
-    if (!state.company && comp?.id && comp.features?.supply_enabled) {
-      state.preloadedCompany = comp;
-      applySupplyBranding(comp);
-    }
-  } catch (e) {
-    console.warn('[Veropsa Supply] Preload branding dilewati:', e.message);
+    const company = Array.isArray(data) ? data[0] : data;
+    if (error || !company?.id || (loginSlug && company.slug !== loginSlug)) return null;
+    if (!state.company && company.features?.supply_enabled) applySupplyBranding(company);
+    return company.id;
+  } catch {
+    return null;
   }
 }
 
-// Muat data perusahaan aktif milik user dari user_roles + companies
-async function loadActiveSupplyTenant() {
-  const { data: authData } = await db.auth.getUser();
-  // Gunakan identitas terverifikasi untuk kueri tenant dan profil.
-  const activeUser = authData?.user;
-  if (!activeUser) {
+const publicTenantId = preloadSupplyBranding();
+
+function resetSupplySession() {
+  document.getElementById('app-screen').classList.add('hidden');
+  document.querySelectorAll('.tab-section').forEach(el => el.classList.add('hidden'));
+  document.getElementById('veropsa-blocked-overlay')?.remove();
+  document.querySelectorAll('#app-screen tbody, #categories-list, #partners-list, #receipt-gallery')
+    .forEach(el => el.replaceChildren());
+  document.querySelectorAll('#app-screen p[id*="kpi-"]').forEach(el => { el.textContent = '-'; });
+  dashChartInstance?.destroy();
+  dashChartInstance = null;
+  closePriceDetail();
+  closeRecapDetail();
+  document.querySelectorAll('#app-screen form, #form-item').forEach(form => form.reset());
+  document.getElementById('item-units-container').replaceChildren();
+  document.getElementById('cmd-results')?.replaceChildren();
+  document.getElementById('detail-tx-content').replaceChildren();
+  document.getElementById('import-preview-body').replaceChildren();
+  document.getElementById('tx-type').value = 'IN';
+  document.getElementById('admin-users-list').replaceChildren();
+  Object.assign(state, {
+    user: null, profile: null, company: null, companyRole: null, driveConfig: null, settings: {},
+    items: [], categories: [], partners: [], partnerPrices: [], transactions: [],
+    dashboardTransactions: [], recentTransactions: []
+  });
+  window._supplyBooted = false;
+  dataRequest++;
+  historyRequest++;
+  receiptRequest++;
+  stockCardRequest++;
+  recapRequest++;
+  analysisRequest++;
+  profitRequest++;
+  window._partnerLastPrices = Object.create(null);
+  window._partnerPricePromises = Object.create(null);
+  partnerPriceSequence++;
+  editRequest++;
+  window._editingTxId = window._editingTxOrig = window._editingTxUpdatedAt = null;
+  document.getElementById('tx-edit-banner')?.classList.add('hidden');
+  document.getElementById('cart-rows').replaceChildren();
+  document.getElementById('tx-receipt-file').value = '';
+  document.dispatchEvent(new Event('tx-draft-reset'));
+  closeCommandPalette();
+  cmdCurrentActions = [];
+  closeItemModal();
+  closeImportModal();
+  closeTxDetailModal();
+  closeARModal();
+  pendingImportRows = [];
+  soDraftOwner = null;
+  soDraft = emptySODraft();
+  arCache = [];
+  arSummary = {};
+  arRequest++;
+  document.getElementById('ar-panel-section')?.remove();
+  document.getElementById('kpi-ar-card')?.remove();
+  priceAnalysisList = [];
+  profitState = { byItem: [], byPartner: [] };
+  recapState = { rawItems: [], suppliers: [], divisions: [], selectedDetail: null };
+}
+
+async function loadActiveSupplyTenant(version = ++loginVersion) {
+  resetSupplySession();
+  const { data: authData, error: authError } = await db.auth.getUser();
+  const user = authData?.user;
+  if (version !== loginVersion) return false;
+  if (authError || !user?.id) {
     showLogin();
     return false;
   }
-  state.user = activeUser;
-
-  const { data: roles, error } = await db
-    .from('user_roles')
-    .select('company_id, role, companies(*)')
-    .eq('user_id', activeUser.id);
-
-  if (error) {
-    console.error('[Veropsa Supply] Error baca user_roles:', error.message);
-    showToast('Gagal memuat data perusahaan: ' + error.message, 'error');
+  const denied = message => {
+    showSupplyBlockedOverlay('Akses Supply Dibatasi', message);
     return false;
-  }
-
-  if (!roles || roles.length === 0) {
-    showSupplyBlockedOverlay('Akun Belum Terdaftar di Perusahaan', 'Hubungi administrator untuk menautkan akun Anda ke perusahaan aktif.');
-    return false;
-  }
-
-  const params = new URLSearchParams(window.location.search);
-  const explicitSlug = (params.get('c') || params.get('company') || '').toLowerCase();
-  const host = (window.location.hostname || '').toLowerCase();
-
-  // Prioritas: 1) ?c=slug eksplisit, 2) custom domain supply, 3) tenant aktif yang punya supply_enabled
-  const chosen = (explicitSlug ? roles.find(r => r.companies && String(r.companies.slug || '').toLowerCase() === explicitSlug) : null)
-    || roles.find(r => r.companies && (
-      String(r.companies.domains?.supply || '').toLowerCase() === host ||
-      String(r.companies.domain || '').toLowerCase() === host
-    ))
-    || roles.find(r => r.companies && r.companies.status === 'ACTIVE' && r.companies.features?.supply_enabled)
-    || roles[0];
-
+  };
+  const slug = requestedCompanySlug();
+  if (slug === '') return denied('Kode perusahaan pada tautan tidak valid.');
+  // Jangan ambil integrations milik semua perusahaan pengguna.
+  const { data, error } = await db.from('user_roles')
+    .select('*, companies(id, slug, status, branding, features)').eq('user_id', user.id);
+  if (version !== loginVersion) return false;
+  if (error) return denied('Gagal membaca keanggotaan perusahaan. Muat ulang untuk mencoba lagi.');
+  const roles = (data || []).filter(r => (!Object.hasOwn(r, 'is_active') || r.is_active === true) &&
+    (r.status == null || String(r.status).toUpperCase() === 'ACTIVE'));
+  const domainId = slug ? null : await publicTenantId;
+  if (version !== loginVersion) return false;
+  const chosen = slug
+    ? roles.find(r => r.companies?.slug === slug)
+    : roles.find(r => domainId && r.company_id === domainId) ||
+      roles.find(r => r.companies?.status === 'ACTIVE' && r.companies.features?.supply_enabled);
   const company = chosen?.companies;
-  if (!company) {
-    showSupplyBlockedOverlay('Perusahaan Tidak Ditemukan', 'Data perusahaan untuk akun ini tidak tersedia.');
-    return false;
+  if (!company?.id || chosen.company_id !== company.id) {
+    return denied('Perusahaan tidak ditemukan atau Anda tidak memiliki akses ke perusahaan tersebut.');
   }
-
-  state.company = company;
-  state.companyRole = chosen.role;
-  console.log('[Veropsa Supply] Tenant aktif:', company.slug, '| Features:', company.features);
-
   if (company.status !== 'ACTIVE' || !company.features?.supply_enabled) {
-    applySupplyBranding(company);
-    showSupplyBlockedOverlay(
-      'Layanan Veropsa Supply Nonaktif',
-      `Modul Veropsa Supply untuk "${company.branding?.company_name || company.slug}" sedang dinonaktifkan.`
-    );
-    return false;
+    return denied('Layanan Supply untuk perusahaan ini sedang nonaktif.');
   }
 
-  applySupplyBranding(company);
+  const [access, profileResult] = await Promise.all([
+    db.rpc('supply_can_access_company', { p_company_id: company.id }),
+    db.from('user_profiles').select('*').eq('id', user.id).maybeSingle()
+  ]);
+  if (version !== loginVersion) return false;
+  if (access.error || access.data !== true) return denied('Akses ke perusahaan ini tidak dapat diverifikasi.');
+  if (profileResult.error) return denied('Gagal membaca profil akun. Muat ulang untuk mencoba lagi.');
+  let profile = profileResult.data;
+  const superAdmin = roles.some(r => (r.company_id === company.id || r.company_id == null) &&
+    ['superadmin', 'super_admin'].includes(String(r.role).toLowerCase()));
+  if (!profile && superAdmin) {
+    profile = {
+      id: user.id, email: user.email, is_active: true, is_super_admin: true, role: 'superadmin',
+      can_view_prices: true, can_edit_tx: true, can_delete_tx: true,
+      allowed_tabs: ALL_TABS_META.map(t => t.id)
+    };
+  }
+  if (profile?.is_active !== true) return denied('Akun Anda belum aktif atau belum memiliki profil. Hubungi admin.');
+
+  state.user = user;
+  state.company = { id: company.id, slug: company.slug, status: company.status,
+    branding: company.branding, features: company.features };
+  state.companyRole = chosen.role;
+  state.profile = profile;
+  const settings = userCanAccessTab('settings');
+  if (settings || userCanAccessTab('transactions')) {
+    const fields = settings ? 'id, integrations'
+      : 'id, supply_drive_webhook:integrations->>supply_drive_webhook, supply_drive_secret:integrations->>supply_drive_secret';
+    const config = await db.from('companies').select(fields).eq('id', company.id).single();
+    if (version !== loginVersion) return false;
+    if (!config.error && config.data?.id === company.id) {
+      const { id, integrations, supply_drive_webhook, supply_drive_secret } = config.data;
+      state.driveConfig = {
+        company_id: id,
+        integrations: settings ? integrations || {} : { supply_drive_webhook, supply_drive_secret }
+      };
+    } else {
+      showToast('Konfigurasi Drive gagal dimuat. Unggah nota dan simpan pengaturan dinonaktifkan.', 'error');
+    }
+  }
   return true;
 }
 
-// Hook 1: Pastikan applyWhiteLabel() selalu memprioritaskan companies.branding
-const _origApplyWhiteLabelSupply = applyWhiteLabel;
-applyWhiteLabel = function () {
-  if (state.company) applySupplyBranding(state.company);
-  _origApplyWhiteLabelSupply();
-  if (state.company) applySupplyBranding(state.company);
-};
-
-// Hook 2 (Lapis 2): Blokir akses tab dari userCanAccessTab() — otomatis memblokir sidebar & switchTab()
-const _origUserCanAccessTabSupply = userCanAccessTab;
-userCanAccessTab = function (tabId) {
-  if (!supplyTabAllowed(tabId)) return false;
-  return _origUserCanAccessTabSupply(tabId);
-};
-
-// Hook 3 (Lapis 2): Pesan jelas bila user mencoba panggil switchTab() manual lewat Console
-const _origSwitchTabSupply = switchTab;
-switchTab = function (tabId) {
-  if (!supplyTabAllowed(tabId)) {
-    showToast('Fitur ini tidak aktif pada paket perusahaan Anda.', 'error');
-    return;
-  }
-  _origSwitchTabSupply(tabId);
-  applySupplyFeatureFlagsUI();
-};
-
-// Hook 4 (Lapis 2): Sembunyikan fitur OFF dari Command Palette (Ctrl+K) termasuk untuk Admin
-const _origBuildCmdSupply = buildCommandList;
-buildCommandList = function (query) {
-  const list = _origBuildCmdSupply(query);
-  return list.filter(item => {
-    if (item.group === 'Navigasi Cepat') {
-      const match = ALL_TABS_META.find(t => item.label.startsWith(t.label.substring(0, 2)));
-      return match ? supplyTabAllowed(match.id) : true;
-    }
-    return true;
-  });
-};
-
-// Hook 5 (Lapis 2): Kunci modul Piutang dengan saklar supply_piutang
-const _origArCanAccessSupply = arCanAccess;
-arCanAccess = function () {
-  if (!supplyHasFeature('supply_piutang')) return false;
-  return _origArCanAccessSupply();
-};
-
-// Hook 6: Jalankan loadActiveSupplyTenant() tepat sebelum showApp() berjalan
-const _origShowAppSupply = showApp;
-showApp = async function (...args) {
-  const ok = await loadActiveSupplyTenant();
-  if (!ok) return;
-  await _origShowAppSupply(...args);
-  applySupplyBranding(state.company);
-  applySupplyFeatureFlagsUI();
-};
-
-preloadSupplyBranding();
 // ==========================================
 // 18. AUTO-GENERATE KODE SKU BERDASARKAN KATEGORI
 // ==========================================
@@ -4812,22 +4960,30 @@ async function loadAllData(forceFull = false) {
   const isOpen = id => !document.getElementById('tab-' + id).classList.contains('hidden');
   const full = forceFull || !window._supplyBooted || !(isOpen('items') || isOpen('transactions') || isOpen('stockopname'));
   const reloadTransactions = full || !isOpen('items');
+  const priced = canViewPrices();
+  const needsItems = ['items', 'transactions', 'stockopname', 'dashboard', 'pricing', 'reports'].some(userCanAccessTab);
+  const needsCategories = ['items', 'stockopname', 'master'].some(userCanAccessTab);
+  const needsPartners = ['transactions', 'pricing', 'master', 'recap'].some(userCanAccessTab);
+  const itemColumns = 'id, sku, name, category_id, base_unit, min_stock, current_stock, location, categories(name), ' +
+    (priced ? 'avg_cost, default_sell_price, item_units(unit_name, conversion_factor, sell_price)'
+      : 'item_units(unit_name, conversion_factor)');
   try {
     const [items, categories, partners, prices, dashboard] = await Promise.all([
-      fetchAllPaged(() => companyRead('items', 'id, sku, name, category_id, base_unit, min_stock, current_stock, location, avg_cost, default_sell_price, categories(name), item_units(unit_name, conversion_factor, sell_price)').order('name')),
-      (full || isOpen('items')) && fetchAllPaged(() => companyRead('categories', 'id, name, code_prefix').order('name')),
-      full && fetchAllPaged(() => companyRead('partners', 'id, name, type, phone').order('name')),
-      full && fetchAllPaged(() => companyRead('partner_prices',
-        'id, partner_id, item_id, unit_name, custom_price, notes, partners(name, type), items(sku, name, base_unit, avg_cost, default_sell_price, item_units(unit_name, conversion_factor, sell_price))')
-        .order('updated_at', { ascending: false })),
-      reloadTransactions && fetchDashboardData(),
-      reloadTransactions && loadTransactionHistory(),
+      needsItems ? fetchAllPaged(() => companyRead('items', itemColumns).eq('item_units.company_id', companyId).order('name')) : [],
+      needsCategories && (full || isOpen('items')) && fetchAllPaged(() => companyRead('categories', 'id, name, code_prefix').order('name')),
+      needsPartners && full && fetchAllPaged(() => companyRead('partners', 'id, name, type, phone').order('name')),
+      full && priced && (userCanAccessTab('transactions') || userCanAccessTab('pricing')) &&
+        fetchAllPaged(() => companyRead('partner_prices', userCanAccessTab('pricing')
+          ? 'id, partner_id, item_id, unit_name, custom_price, notes, partners(name, type), items(sku, name, base_unit, avg_cost, default_sell_price, item_units(unit_name, conversion_factor, sell_price))'
+          : 'partner_id, item_id, unit_name, custom_price').order('updated_at', { ascending: false })),
+      reloadTransactions && userCanAccessTab('dashboard') && fetchDashboardData(),
+      reloadTransactions && userCanAccessTab('transactions') && loadTransactionHistory(),
       isOpen('reports') && loadReceiptGallery()
     ]);
     if (request !== dataRequest || getActiveCompanyId() !== companyId) return;
     if (categories) state.categories = categories;
     if (partners) state.partners = partners;
-    if (prices) state.partnerPrices = prices;
+    if (full || !priced) state.partnerPrices = prices || [];
     if (dashboard) {
       state.dashboardTransactions = dashboard.activity;
       state.recentTransactions = dashboard.recent;
@@ -4836,10 +4992,10 @@ async function loadAllData(forceFull = false) {
     window._supplyBooted = true;
     if (full) {
       applyWhiteLabel();
-      renderMasterData();
+      if (userCanAccessTab('master')) renderMasterData();
     }
-    renderDashboard();
-    renderItemsTable();
+    if (userCanAccessTab('dashboard')) renderDashboard();
+    if (userCanAccessTab('items')) renderItemsTable();
     if (full || categories) populateDropdowns();
   } catch (err) {
     if (request === dataRequest) showToast('Gagal memuat data: ' + err.message, 'error');
@@ -5216,7 +5372,7 @@ async function exportRekapLembagaXLSX() {
   }
 }
 
-// Kaitkan ke resetCart, onTxTypeChange, switchTab, dan showApp
+// Sinkronkan ongkir saat draf atau jenis transaksi berubah.
 if (typeof resetCart === 'function') {
   const _origResetCartShip = resetCart;
   resetCart = function () {
@@ -5238,23 +5394,6 @@ if (typeof onTxTypeChange === 'function') {
   };
 }
 
-if (typeof switchTab === 'function') {
-  const _origSwitchTabShip = switchTab;
-  switchTab = function (tabId) {
-    _origSwitchTabShip(tabId);
-    if (tabId === 'transactions') injectShippingControls();
-    if (tabId === 'recap') injectLembagaExportBtn();
-  };
-}
-
-if (typeof showApp === 'function') {
-  const _origShowAppShip = showApp;
-  showApp = async function (...args) {
-    await _origShowAppShip(...args);
-    injectShippingControls();
-    injectLembagaExportBtn();
-  };
-}
 // ==========================================
 // 21. EXPORT REKAP NOTA PEMBELIAN (.XLSX) — AUTO MERGE TANGGAL & TOKO
 // ==========================================
@@ -5410,22 +5549,6 @@ async function exportRekapNotaBeliXLSX() {
   }
 }
 
-if (typeof switchTab === 'function') {
-  const _origSwitchTabNotaBeli = switchTab;
-  switchTab = function (tabId) {
-    _origSwitchTabNotaBeli(tabId);
-    if (tabId === 'recap') injectNotaBeliExportBtn();
-  };
-}
-
-if (typeof showApp === 'function') {
-  const _origShowAppNotaBeli = showApp;
-  showApp = async function (...args) {
-    await _origShowAppNotaBeli(...args);
-    injectNotaBeliExportBtn();
-  };
-}
-
 // ==========================================
 // 22. EDIT TRANSAKSI LANGSUNG (TANPA HAPUS & INPUT ULANG)
 // ==========================================
@@ -5485,6 +5608,7 @@ function syncAllCartSearchInputs() {
 let editRequest = 0;
 
 async function startEditTransaction(txId) {
+  if (!userCanAccessTab('transactions')) return;
   if (!canEditTransaction()) {
     return showToast('Anda tidak memiliki izin mengedit transaksi.', 'error');
   }
@@ -5503,6 +5627,9 @@ async function startEditTransaction(txId) {
     .single();
   if (companyId !== getActiveCompanyId() || request !== editRequest) return;
   if (error || !tx) return showToast('Gagal memuat rincian nota: ' + (error?.message || 'Nota tidak ditemukan.'), 'error');
+  if (tx.type === 'ADJUSTMENT' && !userCanAccessTab('stockopname')) {
+    return showToast('Anda tidak memiliki akses Stock Opname.', 'error');
+  }
   const details = tx.transaction_items;
   window._editingTxId = txId;
   window._editingTxOrig = tx;
@@ -5538,12 +5665,13 @@ async function startEditTransaction(txId) {
   if (!details || details.length === 0) {
     addCartRow();
   } else {
-    details.forEach(d => {
+    details.forEach((d, index) => {
       addCartRow();
       const row = container.lastElementChild;
       if (!row) return;
 
       row.dataset.editDetail = '1';
+      row.dataset.detailIndex = String(index);
       const sel = row.querySelector('select.cart-item');
       sel.value = d.item_id || '';
       row.dataset.priceItemId = sel.value;
@@ -5791,13 +5919,16 @@ function loadPartnerLastPrices(partnerId, forceRefresh = false) {
   return request;
 }
 
-async function fetchPartnerPrices(partnerId) {
+async function fetchPartnerPrices(partnerId, itemIds = null) {
   try {
-    const data = await fetchAllPaged(() => companyRead('transaction_items',
-      'item_id, unit_price, base_qty, subtotal, created_at, transactions!inner(transaction_date)')
-      .eq('transactions.partner_id', partnerId)
-      .eq('transactions.type', 'OUT')
-      .order('created_at', { ascending: false }));
+    const data = await fetchAllPaged(() => {
+      const query = companyRead('transaction_items',
+        'item_id, unit_price, base_qty, subtotal, created_at, transactions!inner(transaction_date)')
+        .eq('transactions.partner_id', partnerId)
+        .eq('transactions.type', 'OUT')
+        .order('created_at', { ascending: false });
+      return itemIds ? query.in('item_id', itemIds) : query;
+    });
 
     // Urutkan berdasarkan tanggal nota terbaru, lalu created_at terbaru
     const sorted = (data || []).sort((a, b) => {
@@ -5860,7 +5991,7 @@ document.getElementById('cart-rows').addEventListener('input', event => {
 });
 
 function canRecallPrice(partnerId, sequence) {
-  return partnerId && sequence === partnerPriceSequence &&
+  return canViewPrices() && partnerId && sequence === partnerPriceSequence &&
     document.getElementById('tx-type').value === 'OUT' &&
     document.getElementById('tx-partner').value === partnerId;
 }
