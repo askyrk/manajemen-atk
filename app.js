@@ -13,6 +13,8 @@ let state = {
   partners: [],
   items: [],
   transactions: [],
+  dashboardTransactions: [],
+  recentTransactions: [],
   partnerPrices: []
 };
 
@@ -31,8 +33,33 @@ function requireCompanyId() {
 
 function companyRead(table, columns) {
   const companyId = getActiveCompanyId();
-  const query = db.from(table).select(columns);
-  return companyId ? query.eq('company_id', companyId) : query;
+  if (!companyId) throw new Error('Perusahaan aktif tidak ditemukan.');
+  return db.from(table).select(columns).eq('company_id', companyId);
+}
+
+async function fetchAllPaged(queryBuilderFn, { pageSize = 1000, maxPages = 100 } = {}) {
+  const companyId = getActiveCompanyId();
+  const rows = [];
+  for (let page = 0; page < maxPages; page++) {
+    const from = page * pageSize;
+    // Buat builder baru agar filter dan urutan tidak terduplikasi di halaman selanjutnya.
+    const { data, error } = await queryBuilderFn()
+      .order('id', { ascending: true })
+      .range(from, from + pageSize - 1);
+    if (error) throw error;
+    if (companyId !== getActiveCompanyId()) throw new Error('Perusahaan aktif berubah.');
+    if (!Array.isArray(data)) throw new Error('Respons data tidak lengkap.');
+    rows.push(...data);
+    if (data.length < pageSize) return rows;
+  }
+  throw new Error('Batas halaman tercapai. Persempit periode agar data tidak terpotong.');
+}
+
+function filterMonth(query, month, field = 'transaction_date') {
+  if (!month) return query;
+  const [year, number] = month.split('-').map(Number);
+  const nextMonth = getLocalDateString(new Date(year, number, 1));
+  return query.gte(field, month + '-01').lt(field, nextMonth);
 }
 
 function isCompanyAdmin() {
@@ -122,51 +149,28 @@ function formatStockPlain(item) {
   return formatStockBreakdown(item, true);
 }
 
-// Urutan Prioritas Auto-Fill Harga Jual:
-// 1. Harga Khusus Customer untuk satuan yang dipilih (misal: BOX / PAK / PCS)
-// 2. Harga Jual Satuan Besar di Master Barang (jika satuan besar & diisi)
-// 3. Harga Khusus Customer untuk satuan terkecil (base_unit) x Isi
-// 4. Harga Jual Standar satuan terkecil x Isi
-function calculateAutoSellSubtotal(itemId, partnerId, inputQty, inputUnit, factor) {
+function contractPrice(itemId, partnerId, unit) {
+  if (!partnerId || !unit) return null;
+  const match = state.partnerPrices.find(p => p.partner_id === partnerId && p.item_id === itemId &&
+    String(p.unit_name || '').trim().toUpperCase() === unit.trim().toUpperCase());
+  if (match?.custom_price == null || match.custom_price === '') return null;
+  const price = Number(match.custom_price);
+  return Number.isFinite(price) && price >= 0 ? price : null;
+}
+
+// Harga manual dijaga oleh autoFillRowPrice. Kontrak berlaku per satuan, riwayat per base.
+function calculateAutoSellSubtotal(itemId, partnerId, inputQty, inputUnit, factor, recalled = null) {
   const item = state.items.find(i => i.id === itemId);
   if (!item || !inputQty) return 0;
-
-  const qty = Number(inputQty) || 0;
-  const f = Number(factor) || 1;
-  const unitUpper = String(inputUnit || item.base_unit).toUpperCase();
-  const baseUpper = String(item.base_unit || 'PCS').toUpperCase();
-
-  // 1. Cek Harga Khusus Customer sesuai satuan yang dipilih
-  if (partnerId) {
-    const exactCustom = state.partnerPrices.find(
-      pp => pp.partner_id === partnerId && pp.item_id === itemId && String(pp.unit_name || '').toUpperCase() === unitUpper
-    );
-    if (exactCustom && Number(exactCustom.custom_price) > 0) {
-      return qty * Number(exactCustom.custom_price);
-    }
-  }
-
-  // 2. Jika satuan besar & punya harga jual khusus grosir/pak di Master Barang
-  if (unitUpper !== baseUpper) {
-    const unitDef = (item.item_units || []).find(u => String(u.unit_name || '').toUpperCase() === unitUpper);
-    if (unitDef && Number(unitDef.sell_price) > 0) {
-      return qty * Number(unitDef.sell_price);
-    }
-  }
-
-  // 3. Cek Harga Khusus Customer pada satuan terkecil (base_unit) x faktor konversi
-  if (partnerId) {
-    const baseCustom = state.partnerPrices.find(
-      pp => pp.partner_id === partnerId && pp.item_id === itemId && String(pp.unit_name || '').toUpperCase() === baseUpper
-    );
-    if (baseCustom && Number(baseCustom.custom_price) > 0) {
-      return (qty * f) * Number(baseCustom.custom_price);
-    }
-  }
-
-  // 4. Fallback ke Harga Jual Standar satuan terkecil x faktor konversi
-  const stdPrice = Number(item.default_sell_price) || 0;
-  return stdPrice > 0 ? (qty * f * stdPrice) : 0;
+  const qty = Number(inputQty);
+  const baseQty = qty * Number(factor || 1);
+  const contract = contractPrice(itemId, partnerId, inputUnit);
+  if (contract !== null) return qty * contract;
+  if (recalled > 0) return baseQty * recalled;
+  const unit = (item.item_units || []).find(u =>
+    String(u.unit_name).toUpperCase() === String(inputUnit).toUpperCase());
+  if (Number(unit?.sell_price) > 0) return qty * Number(unit.sell_price);
+  return baseQty * (Number(item.default_sell_price) || 0);
 }
 
 // ==========================================
@@ -194,6 +198,7 @@ async function showApp() {
   const today = getLocalDateString();
   document.getElementById('tx-date').value = today;
   document.getElementById('filter-tx-month').value = today.substring(0, 7);
+  document.getElementById('filter-receipt-month').value = today.substring(0, 7);
 
   await loadAllData();
   switchTab('dashboard');
@@ -259,7 +264,7 @@ function switchTab(tabName) {
 
   if (tabName === 'reports') {
     loadStockCard();
-    renderReceiptGallery();
+    loadReceiptGallery();
   }
 }
 
@@ -277,6 +282,7 @@ function applyWhiteLabel() {
   document.getElementById('set-company').value = s.company_name || '';
   document.getElementById('set-subtitle').value = s.subtitle || '';
   document.getElementById('set-address').value = s.address || '';
+  document.getElementById('set-admin-wa').value = s.admin_wa || '';
   document.getElementById('set-gdrive-url').value = s.gdrive_script_url || '';
   document.getElementById('set-gdrive-key').value = s.gdrive_secret_key || '';
 }
@@ -288,8 +294,11 @@ function populateDropdowns() {
     state.categories.map(c => `<option value="${escapeHtml(c.id)}">${escapeHtml(c.name)}</option>`).join('');
   filterCat.value = prevCat;
 
-  document.getElementById('item-category').innerHTML = '<option value="">-- Tanpa Kategori --</option>' +
+  const itemCategory = document.getElementById('item-category');
+  const selectedCategory = itemCategory.value;
+  itemCategory.innerHTML = '<option value="">-- Tanpa Kategori --</option>' +
     state.categories.map(c => `<option value="${escapeHtml(c.id)}">${escapeHtml(c.name)}</option>`).join('');
+  if (selectedCategory) itemCategory.value = selectedCategory;
 
   const repItem = document.getElementById('report-item-select');
   const prevRep = repItem.value;
@@ -304,10 +313,26 @@ function populateDropdowns() {
 // ==========================================
 // 1. DASHBOARD
 // ==========================================
+async function fetchDashboardData() {
+  const now = new Date();
+  // Satu himpunan minimal untuk KPI bulan ini dan kedua rentang grafik.
+  const start = getLocalDateString(new Date(now.getFullYear(), now.getMonth() - 5, 1));
+  const end = getLocalDateString(new Date(now.getFullYear(), now.getMonth() + 1, 1));
+  const [activity, recent] = await Promise.all([
+    fetchAllPaged(() => companyRead('transactions', 'transaction_date, type')
+      .gte('transaction_date', start).lt('transaction_date', end).order('transaction_date')),
+    companyRead('transactions', 'id, transaction_date, reference_no, type, partners(name)')
+      .order('transaction_date', { ascending: false }).order('created_at', { ascending: false })
+      .order('id', { ascending: true }).limit(8)
+  ]);
+  if (recent.error) throw recent.error;
+  return { activity, recent: recent.data };
+}
+
 function renderDashboard() {
   const lowItems = state.items.filter(i => Number(i.current_stock) <= Number(i.min_stock));
   const currentMonth = getLocalDateString().substring(0, 7);
-  const monthTx = state.transactions.filter(t => (t.transaction_date || '').startsWith(currentMonth));
+  const monthTx = state.dashboardTransactions.filter(t => (t.transaction_date || '').startsWith(currentMonth));
   const totalValue = state.items.reduce((sum, i) => sum + (Math.max(0, Number(i.current_stock)) * Number(i.avg_cost || 0)), 0);
 
   document.getElementById('kpi-total-items').textContent = state.items.length;
@@ -326,14 +351,14 @@ function renderDashboard() {
         <td class="p-3 font-mono text-swiss-muted">${i.min_stock} ${escapeHtml(i.base_unit)}</td>
       </tr>
     `).join('');
-    renderDashboardChart();
   }
+  renderDashboardChart();
 
   const recentBody = document.getElementById('dash-recent-tx-body');
-  if (state.transactions.length === 0) {
+  if (state.recentTransactions.length === 0) {
     recentBody.innerHTML = '<tr><td colspan="3" class="p-4 text-center text-swiss-muted font-mono">Belum ada transaksi.</td></tr>';
   } else {
-    recentBody.innerHTML = state.transactions.slice(0, 8).map(t => `
+    recentBody.innerHTML = state.recentTransactions.map(t => `
       <tr class="hover:bg-neutral-50 cursor-pointer" data-action="detail" data-tx-id="${escapeHtml(t.id)}">
         <td class="p-3"><div class="font-mono font-semibold">${escapeHtml(t.reference_no)}</div><div class="text-[10px] text-swiss-muted font-mono">${escapeHtml(t.transaction_date)}</div></td>
         <td class="p-3">${renderTypeBadge(t.type)}</td>
@@ -401,10 +426,11 @@ function autoFillRowPrice(rowId) {
   const partnerId = document.getElementById('tx-partner').value || null;
   const qty = Number(row.querySelector('.cart-qty').value) || 0;
   const [factor, inputUnit] = row.querySelector('.cart-unit').value.split('|');
-  const recalled = Number(row.dataset.partnerUnitPrice);
-  const autoSub = recalled > 0
-    ? recalled * qty * Number(factor)
-    : calculateAutoSellSubtotal(itemId, partnerId, qty, inputUnit, factor);
+  const info = !row.dataset.historicalUnit && contractPrice(itemId, partnerId, inputUnit) === null
+    ? window._partnerLastPrices[partnerId]?.[itemId] : null;
+  setRowPriceHint(row, info
+    ? `★ Harga terakhir instansi (${formatRupiah(info.unitPrice)}/satuan dasar • ${info.date})` : '');
+  const autoSub = calculateAutoSellSubtotal(itemId, partnerId, qty, inputUnit, factor, info?.unitPrice);
   row.querySelector('.cart-subtotal').value = Math.round(autoSub);
   recalcGrandTotal();
 }
@@ -469,7 +495,7 @@ function addCartRow() {
     </div>
     <div class="md:col-span-2">
       <label class="block font-mono text-[10px] uppercase text-swiss-muted mb-1">Satuan</label>
-      <select class="cart-unit swiss-input text-xs font-mono" onchange="recalcRow('${rowId}')">
+      <select class="cart-unit swiss-input text-xs font-mono" onchange="onCartUnitChange('${rowId}')">
         <option value="1|PCS">PCS</option>
       </select>
     </div>
@@ -501,6 +527,8 @@ function onCartItemChange(rowId) {
   const itemId = row.querySelector('.cart-item').value;
   const itemChanged = row.dataset.priceItemId !== itemId;
   if (itemChanged) {
+    delete row.dataset.historicalUnit;
+    delete row.dataset.historicalFactor;
     row.dataset.priceItemId = itemId;
     delete row.dataset.manualPrice;
     clearPartnerPrice(row);
@@ -515,7 +543,29 @@ function onCartItemChange(rowId) {
   delete row.dataset.missingItem;
   row.querySelector('.missing-item-warning')?.remove();
   refreshCartUnits(row, item, itemChanged);
-  if (itemChanged) recallRowPrice(row);
+}
+
+function onCartUnitChange(rowId) {
+  const row = document.getElementById(rowId);
+  if (row.dataset.historicalUnit) {
+    delete row.dataset.historicalUnit;
+    delete row.dataset.historicalFactor;
+    row.querySelector('.cart-unit option[data-historical]')?.remove();
+  }
+  recalcRow(rowId);
+  recallRowPrice(row);
+}
+
+function selectHistoricalUnit(row) {
+  const select = row.querySelector('.cart-unit');
+  const { historicalFactor: factor, historicalUnit: unit } = row.dataset;
+  const value = `${factor}|${unit}`;
+  if (!Array.from(select.options).some(o => o.value === value)) {
+    const option = new Option(`${unit} (x${factor}, historis)`, value);
+    option.dataset.historical = '1';
+    select.appendChild(option);
+  }
+  select.value = value;
 }
 
 function refreshCartUnits(row, item, itemChanged = false) {
@@ -528,6 +578,11 @@ function refreshCartUnits(row, item, itemChanged = false) {
     opts += `<option value="${escapeHtml(u.conversion_factor)}|${escapeHtml(u.unit_name)}">${escapeHtml(u.unit_name)} (x${escapeHtml(u.conversion_factor)}${priceTag})</option>`;
   });
   unitSelect.innerHTML = opts;
+  if (window._editingTxId && row.dataset.historicalUnit) {
+    selectHistoricalUnit(row);
+    recalcRow(row.id, false);
+    return;
+  }
   // Nama satuan tetap sama meski faktor konversi di Master Barang berubah.
   const retained = !itemChanged && Array.from(unitSelect.options).find(
     option => option.value.split('|')[1].trim().toUpperCase() === previousUnit
@@ -536,8 +591,8 @@ function refreshCartUnits(row, item, itemChanged = false) {
 
   // Beri OCR kesempatan mencocokkan satuan sebelum menghitung jumlah dasar.
   row.dispatchEvent(new CustomEvent('cart-units-updated', { detail: { unitRetained: Boolean(retained) } }));
-  const updatePrice = itemChanged || (!window._editingTxId && previousValue !== unitSelect.value);
-  recalcRow(row.id, updatePrice);
+  recalcRow(row.id, itemChanged || !window._editingTxId);
+  if (itemChanged || previousValue !== unitSelect.value) recallRowPrice(row);
 }
 
 function recalcRow(rowId, updatePrice = true) {
@@ -555,7 +610,13 @@ function recalcGrandTotal() {
   document.querySelectorAll('.cart-subtotal').forEach(el => {
     total += Number(el.value) || 0;
   });
-  document.getElementById('tx-grand-total').textContent = formatRupiah(total);
+  const purchase = document.getElementById('tx-type').value === 'IN';
+  const shipping = purchase ? Math.max(0, Number(document.getElementById('tx-shipping-cost')?.value) || 0) : 0;
+  const breakdown = document.getElementById('tx-purchase-totals');
+  breakdown.classList.toggle('hidden', !purchase || !canViewPrices());
+  breakdown.textContent = `Subtotal Barang: ${formatRupiah(total)} • Ongkir: ${formatRupiah(shipping)}`;
+  document.getElementById('tx-total-label').textContent = purchase ? 'TOTAL AKHIR' : 'TOTAL NILAI NOTA';
+  document.getElementById('tx-grand-total').textContent = formatRupiah(total + shipping);
 }
 
 function compressImageToBase64(file, maxWidth = 1280, quality = 0.75) {
@@ -647,6 +708,41 @@ async function saveTransaction() {
 }
 
 async function submitTransaction(txId) {
+  const btn = document.getElementById('btn-save-tx');
+  if (btn.disabled) return;
+  const companyId = requireCompanyId();
+  if (!companyId) return;
+  btn.disabled = true;
+  try {
+    const sequence = partnerPriceSequence;
+    const partner = document.getElementById('tx-partner').value;
+    if (canRecallPrice(partner, sequence)) {
+      btn.textContent = 'Memeriksa harga...';
+      const rows = Array.from(document.querySelectorAll('#cart-rows .cart-row'));
+      const pending = rows.map(recallRowPrice);
+      const versions = rows.map(row => row.dataset.priceVersion);
+      const ready = await Promise.all(pending);
+      const current = document.querySelectorAll('#cart-rows .cart-row');
+      if (!canRecallPrice(partner, sequence) || ready.includes(false) ||
+          current.length !== rows.length || rows.some((row, i) =>
+            row !== current[i] || row.dataset.priceVersion !== versions[i])) {
+        return showToast('Harga belum terverifikasi atau keranjang berubah. Periksa dan simpan ulang.', 'error');
+      }
+    }
+    if (companyId !== getActiveCompanyId() || window._editingTxId !== txId) return;
+    await persistTransaction(txId, companyId, btn);
+  } catch (err) {
+    if (err.message?.includes('Konflik edit:')) {
+      return showToast('Konflik edit: nota sudah berubah. Draft tetap terbuka. Periksa perubahan sebelum memuat ulang nota.', 'error');
+    }
+    showToast('Gagal menyimpan: ' + err.message, 'error');
+  } finally {
+    btn.disabled = false;
+    btn.textContent = window._editingTxId ? 'Simpan Perubahan Nota' : 'Simpan Transaksi';
+  }
+}
+
+async function persistTransaction(txId, companyId, btn) {
   const rows = Array.from(document.querySelectorAll('#cart-rows .cart-row'));
   if (rows.some(row => row.dataset.missingItem === '1')) {
     return showToast('Barang tidak ditemukan. Pilih barang pengganti atau hapus baris bertanda merah sebelum menyimpan.', 'error');
@@ -662,11 +758,7 @@ async function submitTransaction(txId) {
     return showToast('Periksa dan konfirmasi satuan pada baris bertanda kuning hasil scan sebelum menyimpan.', 'error');
   }
 
-  const companyId = requireCompanyId();
-  if (!companyId) return;
   const original = txId ? window._editingTxOrig : null;
-  const btn = document.getElementById('btn-save-tx');
-  if (btn.disabled) return;
   const type = document.getElementById('tx-type').value;
   const txDate = document.getElementById('tx-date').value;
   const refNo = document.getElementById('tx-ref').value.trim();
@@ -718,48 +810,37 @@ async function submitTransaction(txId) {
     args.p_expected_updated_at = window._editingTxUpdatedAt || null;
   }
 
-  btn.disabled = true;
-  try {
-    const urls = parseReceiptUrls(original?.receipt_url);
-    for (const file of receiptFiles) {
-      btn.textContent = 'Mengupload foto nota...';
-      const suffix = txId || receiptFiles.length > 1 ? `_${urls.length + 1}` : '';
-      urls.push(await uploadReceiptToDrive(file, txDate, refNo, suffix));
-    }
-    args.p_receipt_url = urls.join(' | ') || null;
-    if (getActiveCompanyId() !== companyId || window._editingTxId !== txId ||
-        (txId && original !== window._editingTxOrig)) {
-      return showToast('Perusahaan atau mode transaksi berubah. Periksa kembali draft.', 'error');
-    }
-    btn.textContent = 'Menyimpan transaksi...';
-    const { data: res, error } = txId
-      ? await db.rpc('supply_update_transaction', args)
-      : await db.rpc('supply_create_transaction', args);
-    if (error) throw error;
-
-    invalidatePartnerPrices(res?.old_partner_id || original?.partner_id, res?.partner_id || partnerId);
-    showToast(`Transaksi ${refNo} berhasil disimpan!`);
-    if (res?.overpaid === true) {
-      showToast('Peringatan: total cicilan tercatat melebihi total nota baru. Periksa riwayat pembayaran.', 'error');
-    }
-    if (window._editingTxId === txId && (!txId || original === window._editingTxOrig)) {
-      if (txId) cancelEditTransaction();
-      else {
-        onTxTypeChange();
-        resetCart();
-      }
-    }
-    await loadAllData();
-    if (type === 'OUT' || original?.type === 'OUT') await loadARData();
-  } catch (err) {
-    if (err.message?.includes('Konflik edit:')) {
-      return showToast('Konflik edit: nota sudah berubah. Draft tetap terbuka. Periksa perubahan sebelum memuat ulang nota.', 'error');
-    }
-    showToast('Gagal menyimpan: ' + err.message, 'error');
-  } finally {
-    btn.disabled = false;
-    btn.textContent = window._editingTxId ? 'Simpan Perubahan Nota' : 'Simpan Transaksi';
+  const urls = parseReceiptUrls(original?.receipt_url);
+  for (const file of receiptFiles) {
+    btn.textContent = 'Mengupload foto nota...';
+    const suffix = txId || receiptFiles.length > 1 ? `_${urls.length + 1}` : '';
+    urls.push(await uploadReceiptToDrive(file, txDate, refNo, suffix));
   }
+  args.p_receipt_url = urls.join(' | ') || null;
+  if (getActiveCompanyId() !== companyId || window._editingTxId !== txId ||
+      (txId && original !== window._editingTxOrig)) {
+    return showToast('Perusahaan atau mode transaksi berubah. Periksa kembali draft.', 'error');
+  }
+  btn.textContent = 'Menyimpan transaksi...';
+  const { data: res, error } = txId
+    ? await db.rpc('supply_update_transaction', args)
+    : await db.rpc('supply_create_transaction', args);
+  if (error) throw error;
+
+  invalidatePartnerPrices(res?.old_partner_id || original?.partner_id, res?.partner_id || partnerId);
+  showToast(`Transaksi ${refNo} berhasil disimpan!`);
+  if (res?.overpaid === true) {
+    showToast('Peringatan: total cicilan tercatat melebihi total nota baru. Periksa riwayat pembayaran.', 'error');
+  }
+  if (window._editingTxId === txId && (!txId || original === window._editingTxOrig)) {
+    if (txId) cancelEditTransaction();
+    else {
+      resetCart();
+      onTxTypeChange();
+    }
+  }
+  await loadAllData();
+  if (type === 'OUT' || original?.type === 'OUT') await loadARData();
 }
 
 function delegateActions(container, handlers) {
@@ -803,6 +884,27 @@ delegateActions(document.getElementById('tx-history-body'), {
   copy: ({ txId }, button) => appendInTxToOutCart(txId, button),
   delete: ({ txId, ref }) => deleteTransaction(txId, ref)
 });
+
+let historyRequest = 0;
+async function loadTransactionHistory() {
+  const request = ++historyRequest;
+  const month = document.getElementById('filter-tx-month').value;
+  const tbody = document.getElementById('tx-history-body');
+  tbody.innerHTML = '<tr><td colspan="6" class="p-4">Memuat transaksi...</td></tr>';
+  try {
+    const rows = await fetchAllPaged(() => filterMonth(companyRead('transactions',
+      'id, transaction_date, type, reference_no, partner_id, receipt_url, partners(name)'), month)
+      .order('transaction_date', { ascending: false }).order('created_at', { ascending: false }));
+    if (request !== historyRequest) return;
+    state.transactions = rows;
+    renderTransactionsTable();
+  } catch (err) {
+    if (request !== historyRequest) return;
+    state.transactions = [];
+    tbody.innerHTML = '<tr><td colspan="6" class="p-4">Riwayat gagal dimuat.</td></tr>';
+    showToast('Gagal memuat riwayat: ' + err.message, 'error');
+  }
+}
 
 function renderTransactionsTable() {
   const typeFilter = document.getElementById('filter-tx-type').value;
@@ -850,20 +952,27 @@ function renderTransactionsTable() {
 }
 
 async function openTxDetail(txId) {
-  const tx = state.transactions.find(t => t.id === txId);
-  if (!tx) return;
-
   const companyId = requireCompanyId();
   if (!companyId) return;
-  const { data: details, error } = await db.from('transaction_items')
-    .select('input_qty, input_unit, base_qty, subtotal, items(sku, name, base_unit)')
-    .eq('company_id', companyId)
-    .eq('transaction_id', txId);
-
-  if (error) return showToast(error.message, 'error');
+  let tx, details;
+  try {
+    const [header, rows] = await Promise.all([
+      companyRead('transactions', 'id, reference_no, transaction_date, type, notes, receipt_url, shipping_cost, shipping_note, partners(name)')
+        .eq('id', txId).single(),
+      fetchAllPaged(() => companyRead('transaction_items', 'input_qty, input_unit, base_qty, subtotal, items(sku, name, base_unit)')
+        .eq('transaction_id', txId).order('created_at'))
+    ]);
+    if (header.error) throw header.error;
+    tx = header.data;
+    details = rows;
+  } catch (err) {
+    return showToast('Gagal memuat detail nota: ' + err.message, 'error');
+  }
 
   document.getElementById('detail-tx-ref').textContent = `${tx.reference_no} — ${tx.transaction_date}`;
-  const grandTotal = (details || []).reduce((s, d) => s + Number(d.subtotal || 0), 0);
+  const subtotal = details.reduce((s, d) => s + Number(d.subtotal || 0), 0);
+  const shipping = Number(tx.shipping_cost) || 0;
+  const purchase = tx.type === 'IN';
   const receiptUrls = receiptLinks(tx.receipt_url);
 
   document.getElementById('detail-tx-content').innerHTML = `
@@ -901,7 +1010,13 @@ async function openTxDetail(txId) {
         `).join('')}
       </tbody>
     </table>
-    <div class="text-right font-mono font-bold text-sm">TOTAL: ${formatRupiah(grandTotal)}</div>
+    <div class="text-right font-mono space-y-1">
+      ${purchase ? `<div>Subtotal Barang: ${formatRupiah(subtotal)}</div>` : ''}
+      ${purchase || shipping || tx.shipping_note ? `
+        <div>${purchase ? 'Ongkir' : 'Biaya kirim penjual'}${tx.shipping_note ? ' (' + escapeHtml(tx.shipping_note) + ')' : ''}: ${formatRupiah(shipping)}</div>
+      ` : ''}
+      <div class="font-bold text-sm">${purchase ? 'Total Akhir' : 'Total Nota'}: ${formatRupiah(purchase ? subtotal + shipping : subtotal)}</div>
+    </div>
   `;
 
   document.getElementById('modal-tx-detail').classList.remove('hidden');
@@ -961,7 +1076,10 @@ function onSellPriceInput() {
   updatePriceWarning(cost, sell);
 }
 
+let itemModalGeneration = 0;
+
 function openItemModal(itemId = null) {
+  itemModalGeneration++;
   document.getElementById('form-item').reset();
   document.getElementById('item-id').value = '';
   document.getElementById('item-units-container').innerHTML = '';
@@ -978,18 +1096,21 @@ function openItemModal(itemId = null) {
     document.getElementById('item-base-unit').value = item.base_unit;
     document.getElementById('item-min-stock').value = item.min_stock;
     document.getElementById('item-location').value = item.location || '';
-    document.getElementById('item-avg-cost').value = Math.round(Number(item.avg_cost) || 0);
-    document.getElementById('item-sell-price').value = Math.round(Number(item.default_sell_price) || 0);
+    document.getElementById('item-avg-cost').value = item.avg_cost ?? '';
+    document.getElementById('item-sell-price').value = item.default_sell_price ?? '';
     onSellPriceInput();
     (item.item_units || []).forEach(u => addUnitRow(u.unit_name, u.conversion_factor, u.sell_price));
   } else {
     document.getElementById('modal-item-title').textContent = 'Tambah Barang Baru';
   }
 
+  const cost = document.getElementById('item-avg-cost');
+  cost.dataset.initialCost = cost.value;
   document.getElementById('modal-item').classList.remove('hidden');
 }
 
 function closeItemModal() {
+  itemModalGeneration++;
   document.getElementById('modal-item').classList.add('hidden');
 }
 
@@ -1009,56 +1130,86 @@ function addUnitRow(unitName = '', factor = '', sellPrice = '') {
 
 document.getElementById('form-item').addEventListener('submit', async (e) => {
   e.preventDefault();
+  const form = e.currentTarget;
+  const btn = form.querySelector('[type="submit"]');
+  if (btn.disabled) return;
+  const companyId = requireCompanyId();
+  if (!companyId) return;
+  const generation = itemModalGeneration;
   const id = document.getElementById('item-id').value;
+  const cost = document.getElementById('item-avg-cost');
   const payload = {
     sku: document.getElementById('item-sku').value.trim().toUpperCase(),
     category_id: document.getElementById('item-category').value || null,
     name: document.getElementById('item-name').value.trim(),
     base_unit: document.getElementById('item-base-unit').value.trim().toUpperCase(),
     min_stock: Number(document.getElementById('item-min-stock').value) || 0,
-    location: document.getElementById('item-location').value.trim(),
-    avg_cost: Number(document.getElementById('item-avg-cost').value) || 0,
-    default_sell_price: Number(document.getElementById('item-sell-price').value) || 0
+    location: document.getElementById('item-location').value.trim()
   };
-
-  if (!canViewPrices()) {
-    delete payload.avg_cost;
-    delete payload.default_sell_price;
+  if (canViewPrices()) {
+    if (!id || Number(cost.value) !== Number(cost.dataset.initialCost)) {
+      payload.avg_cost = Number(cost.value);
+    }
+    payload.default_sell_price = Number(document.getElementById('item-sell-price').value) || 0;
   }
+  const units = Array.from(form.querySelectorAll('.unit-row'), row => ({
+    unit_name: row.querySelector('.unit-name').value.trim().toUpperCase(),
+    conversion_factor: Number(row.querySelector('.unit-factor').value),
+    sell_price: Number(row.querySelector('.unit-sell-price').value) || 0
+  }));
+  if (units.some(u => !u.unit_name || !Number.isFinite(u.conversion_factor) || u.conversion_factor <= 1)) {
+    return showToast('Periksa nama dan isi satuan sebelum menyimpan.', 'error');
+  }
+
+  btn.disabled = true;
   try {
     let savedId = id;
+    let oldUnits = [];
     if (id) {
-      const { error } = await db.from('items').update(payload).eq('id', id);
+      const { data, error } = await db.from('items').update(payload)
+        .eq('company_id', companyId).eq('id', id).select('id').single();
       if (error) throw error;
+      if (data?.id !== id) throw new Error('Barang tidak diperbarui. Satuan tidak diubah.');
+      // Baca versi tersimpan sebelum menghapus, bukan isi modal yang bisa sudah berubah.
+      const previous = await db.from('item_units').select('*').eq('item_id', id);
+      if (previous.error) throw previous.error;
+      if (!Array.isArray(previous.data)) throw new Error('Satuan lama gagal dibaca. Satuan tidak diubah.');
+      oldUnits = previous.data;
       const { error: deleteError } = await db.from('item_units').delete().eq('item_id', id);
-      if (deleteError) throw new Error('Satuan lama gagal dihapus. Satuan baru belum ditambahkan. ' + deleteError.message);
+      if (deleteError) throw new Error('Satuan lama gagal dihapus. ' + deleteError.message);
     } else {
-      const { data, error } = await db.from('items').insert([payload]).select().single();
+      const { data, error } = await db.from('items').insert([{ ...payload, company_id: companyId }]).select('id').single();
       if (error) throw error;
       savedId = data.id;
+      if (generation === itemModalGeneration) document.getElementById('item-id').value = savedId;
     }
 
-    const unitRows = Array.from(document.querySelectorAll('.unit-row'));
-    const unitsPayload = unitRows.map(r => ({
-      item_id: savedId,
-      unit_name: r.querySelector('.unit-name').value.trim().toUpperCase(),
-      conversion_factor: Number(r.querySelector('.unit-factor').value),
-      sell_price: Number(r.querySelector('.unit-sell-price')?.value) || 0
-    })).filter(u => u.unit_name && u.conversion_factor > 0);
-
-    if (unitsPayload.length > 0) {
-      const { error: uErr } = await db.from('item_units').insert(unitsPayload);
-      if (uErr) {
-        if (!id) document.getElementById('item-id').value = savedId;
-        throw new Error('Barang sudah tersimpan, tetapi satuan baru gagal disimpan. Periksa satuan dan simpan ulang. ' + uErr.message);
+    if (units.length) {
+      try {
+        const { error } = await db.from('item_units').insert(units.map(u => ({ ...u, item_id: savedId })));
+        if (error) throw error;
+      } catch (err) {
+        let status = 'Periksa satuan dan simpan ulang.';
+        if (oldUnits.length) {
+          try {
+            const restore = await db.from('item_units').insert(oldUnits);
+            if (restore.error) throw restore.error;
+            status = 'Satuan lama berhasil dipulihkan.';
+          } catch (restoreError) {
+            status = 'Pemulihan satuan lama gagal. Periksa data barang segera. ' + restoreError.message;
+          }
+        }
+        throw new Error('Barang tersimpan, tetapi satuan baru gagal disimpan. ' + status + ' ' + err.message);
       }
     }
 
-    closeItemModal();
-    showToast('Data barang & harga satuan berhasil disimpan.');
+    if (generation === itemModalGeneration) closeItemModal();
+    showToast('Barang ' + payload.sku + ' dan satuannya berhasil disimpan.');
     await loadAllData();
   } catch (err) {
-    showToast('Gagal menyimpan barang: ' + err.message, 'error');
+    showToast('Gagal menyimpan ' + payload.sku + ': ' + err.message, 'error');
+  } finally {
+    btn.disabled = false;
   }
 });
 
@@ -1073,7 +1224,9 @@ async function deleteItem(id, name) {
 // ==========================================
 // 4. KARTU STOK, ARSIP NOTA & EXPORT CSV
 // ==========================================
+let stockCardRequest = 0;
 async function loadStockCard() {
+  const request = ++stockCardRequest;
   const itemId = document.getElementById('report-item-select').value;
   const tbody = document.getElementById('stock-card-body');
   if (!itemId) {
@@ -1081,11 +1234,18 @@ async function loadStockCard() {
     return;
   }
 
-  const { data, error } = await companyRead('transaction_items', '*, transactions(reference_no, transaction_date, type, partners(name))')
-    .eq('item_id', itemId)
-    .order('created_at', { ascending: false });
-
-  if (error) return showToast(error.message, 'error');
+  tbody.innerHTML = '<tr><td colspan="7" class="p-4">Memuat kartu stok...</td></tr>';
+  let data;
+  try {
+    data = await fetchAllPaged(() => companyRead('transaction_items',
+      'transaction_type, input_qty, input_unit, base_qty, subtotal, transactions(reference_no, transaction_date, partners(name))')
+      .eq('item_id', itemId).order('created_at', { ascending: false }));
+    if (request !== stockCardRequest) return;
+  } catch (err) {
+    if (request !== stockCardRequest) return;
+    tbody.innerHTML = '<tr><td colspan="7" class="p-4">Kartu stok gagal dimuat.</td></tr>';
+    return showToast(err.message, 'error');
+  }
   if (!data || data.length === 0) {
     tbody.innerHTML = '<tr><td colspan="7" class="p-6 text-center text-swiss-muted font-mono">Belum ada mutasi untuk barang ini.</td></tr>';
     return;
@@ -1107,9 +1267,28 @@ async function loadStockCard() {
   }).join('');
 }
 
-function renderReceiptGallery() {
+let receiptRequest = 0;
+async function loadReceiptGallery() {
+  const request = ++receiptRequest;
   const gallery = document.getElementById('receipt-gallery');
-  const withReceipts = state.transactions.map(t => ({ t, urls: receiptLinks(t.receipt_url) }))
+  const month = document.getElementById('filter-receipt-month').value;
+  gallery.textContent = 'Memuat arsip nota...';
+  try {
+    const rows = await fetchAllPaged(() => filterMonth(companyRead('transactions',
+      'transaction_date, type, reference_no, receipt_url, partners(name)'), month)
+      .not('receipt_url', 'is', null).order('transaction_date', { ascending: false })
+      .order('created_at', { ascending: false }));
+    if (request === receiptRequest) renderReceiptGallery(rows);
+  } catch (err) {
+    if (request !== receiptRequest) return;
+    gallery.textContent = 'Arsip nota gagal dimuat.';
+    showToast(err.message, 'error');
+  }
+}
+
+function renderReceiptGallery(rows) {
+  const gallery = document.getElementById('receipt-gallery');
+  const withReceipts = rows.map(t => ({ t, urls: receiptLinks(t.receipt_url) }))
     .filter(entry => entry.urls.length > 0);
   if (withReceipts.length === 0) {
     gallery.innerHTML = '<p class="text-xs font-mono text-swiss-muted col-span-full">Belum ada foto nota yang diunggah.</p>';
@@ -1167,10 +1346,14 @@ function exportStockSummaryCSV() {
 
 async function exportTransactionsCSV() {
   if (!canViewPrices()) return showToast('Anda tidak memiliki izin ekspor nilai transaksi.', 'error');
-  const { data, error } = await companyRead('transaction_items', '*, items(sku, name, base_unit), transactions(reference_no, transaction_date, type, notes, receipt_url, partners(name))')
-    .order('created_at', { ascending: false });
-
-  if (error) return showToast(error.message, 'error');
+  let data;
+  try {
+    data = await fetchAllPaged(() => companyRead('transaction_items',
+      'transaction_type, input_qty, input_unit, base_qty, subtotal, items(sku, name, base_unit), transactions(reference_no, transaction_date, notes, receipt_url, partners(name))')
+      .order('created_at', { ascending: false }));
+  } catch (err) {
+    return showToast('Gagal ekspor jurnal: ' + err.message, 'error');
+  }
   const header = ['Tanggal', 'No Bukti', 'Jenis', 'Partner', 'SKU', 'Nama Barang', 'Qty Input', 'Satuan Input', 'Qty Aktual', 'Satuan Base', 'Subtotal', 'Catatan', 'Link Nota'];
   const rows = (data || []).map(d => [
     d.transactions?.transaction_date, d.transactions?.reference_no, d.transaction_type,
@@ -1251,19 +1434,41 @@ async function deletePartner(id) {
 document.getElementById('form-settings').addEventListener('submit', async (e) => {
   e.preventDefault();
   if (!isCompanyAdmin()) return showToast('Hanya admin perusahaan yang dapat mengubah pengaturan.', 'error');
-  if (!requireCompanyId()) return;
+  const companyId = requireCompanyId();
+  if (!companyId || state.company?.id !== companyId) return;
+  const btn = e.currentTarget.querySelector('[type="submit"]');
+  if (btn.disabled) return;
   const payload = {
-    company_name: document.getElementById('set-company').value.trim(),
-    subtitle: document.getElementById('set-subtitle').value.trim(),
-    address: document.getElementById('set-address').value.trim(),
-    gdrive_script_url: document.getElementById('set-gdrive-url').value.trim(),
-    gdrive_secret_key: document.getElementById('set-gdrive-key').value.trim(),
-    updated_at: new Date().toISOString()
+    branding: {
+      ...state.company.branding,
+      company_name: document.getElementById('set-company').value.trim(),
+      app_subtitle: document.getElementById('set-subtitle').value.trim(),
+      address: document.getElementById('set-address').value.trim(),
+      admin_wa: document.getElementById('set-admin-wa').value.trim()
+    },
+    integrations: {
+      ...state.company.integrations,
+      supply_drive_webhook: document.getElementById('set-gdrive-url').value.trim(),
+      supply_drive_secret: document.getElementById('set-gdrive-key').value.trim()
+    }
   };
-  const { error } = await db.from('app_settings').update(payload).eq('id', 1);
-  if (error) return showToast('Gagal menyimpan pengaturan: ' + error.message, 'error');
-  showToast('Pengaturan white-label & Google Drive disimpan.');
-  await loadAllData();
+
+  btn.disabled = true;
+  try {
+    const { data, error } = await db.from('companies').update(payload).eq('id', companyId).select();
+    if (error) throw error;
+    if (data?.length !== 1 || data[0].id !== companyId) {
+      throw new Error('Tidak ada perusahaan yang diperbarui. Periksa izin admin.');
+    }
+    if (getActiveCompanyId() !== companyId) return;
+    state.company = data[0];
+    applyWhiteLabel();
+    showToast('Pengaturan perusahaan berhasil disimpan.');
+  } catch (err) {
+    showToast('Gagal menyimpan pengaturan: ' + err.message, 'error');
+  } finally {
+    btn.disabled = false;
+  }
 });
 
 // ==========================================
@@ -1273,6 +1478,7 @@ let pendingImportRows = [];
 
 function openImportModal() {
   pendingImportRows = [];
+  reportImportErrors('item-import-errors', []);
   document.getElementById('import-file-input').value = '';
   document.getElementById('import-preview-wrapper').classList.add('hidden');
   document.getElementById('import-preview-body').innerHTML = '';
@@ -1330,52 +1536,81 @@ function normalizeRowKeys(rawRow) {
   return normalized;
 }
 
-function parseOptionalNumber(val) {
-  if (val === '' || val === null || val === undefined) return null;
-  const cleaned = String(val).replace(/[^\d.-]/g, '');
-  if (cleaned === '') return null;
-  const num = Number(cleaned);
-  return isNaN(num) ? null : num;
+function parseIndonesianNumber(raw) {
+  if (typeof raw === 'number') return Number.isFinite(raw) ? raw : NaN;
+  if (typeof raw !== 'string') return NaN;
+  const text = raw.trim().replace(/^Rp\.?\s*/i, '');
+  // Titik dengan kelompok tiga digit adalah pemisah ribuan Indonesia.
+  const local = /^[+-]?(?:\d{1,3}(?:\.\d{3})+|\d+)(?:,\d+)?$/;
+  if (!local.test(text) && !/^[+-]?\d+\.\d+$/.test(text)) return NaN;
+  const value = Number(local.test(text) ? text.replaceAll('.', '').replace(',', '.') : text);
+  return Number.isFinite(value) ? value : NaN;
+}
+
+function importNumber(raw, column, line, errors) {
+  if (raw == null || String(raw).trim() === '') return null;
+  const value = parseIndonesianNumber(raw);
+  if (!Number.isFinite(value) || value < 0) {
+    errors.push('Baris ' + line + ' (' + column + '): "' + raw + '" bukan angka nonnegatif yang valid.');
+    return NaN;
+  }
+  return value;
+}
+
+function reportImportErrors(id, errors) {
+  const el = document.getElementById(id);
+  el.textContent = errors.join('\n');
+  if (errors.length) showToast('Ada angka tidak valid. Baris terkait dilewati. Periksa daftar kesalahan.', 'error');
 }
 
 function handleImportFile(event) {
   const file = event.target.files[0];
   if (!file) return;
+  pendingImportRows = [];
+  document.getElementById('btn-run-import').disabled = true;
+  document.getElementById('import-preview-wrapper').classList.add('hidden');
+  reportImportErrors('item-import-errors', []);
 
   const reader = new FileReader();
   reader.onload = (e) => {
     try {
       const data = new Uint8Array(e.target.result);
-      const workbook = XLSX.read(data, { type: 'array' });
+      const workbook = XLSX.read(data, { type: 'array', raw: true });
       const firstSheet = workbook.Sheets[workbook.SheetNames[0]];
       const rawRows = XLSX.utils.sheet_to_json(firstSheet, { defval: '' });
 
       const skuMap = new Map();
-      rawRows.forEach(raw => {
+      const errors = [];
+      rawRows.forEach((raw, index) => {
         const r = normalizeRowKeys(raw);
         const sku = String(r.SKU || '').trim().toUpperCase();
         const name = String(r.NAMA_BARANG || r.NAMA_PRODUK || r.NAMA || '').trim();
         if (!sku || !name) return;
 
-        skuMap.set(sku, {
+        const line = (raw.__rowNum__ ?? index + 1) + 1;
+        const read = (column, value) => importNumber(value, column, line, errors);
+        const before = errors.length;
+        const item = {
           sku,
           name,
           categoryName: String(r.KATEGORI || '').trim(),
           base_unit: String(r.SATUAN_TERKECIL || r.SATUAN || 'PCS').trim().toUpperCase() || 'PCS',
-          min_stock: Number(r.STOK_MIN || r.MIN_STOCK || 0) || 0,
+          min_stock: read('STOK_MIN', r.STOK_MIN ?? r.MIN_STOCK) ?? 0,
           location: String(r.LOKASI || '').trim(),
-          avg_cost: parseOptionalNumber(r.HPP_MODAL ?? r.HPP ?? r.MODAL),
-          default_sell_price: parseOptionalNumber(r.HARGA_JUAL ?? r.HARGA_JUAL_STANDAR),
+          avg_cost: read('HPP_MODAL', r.HPP_MODAL ?? r.HPP ?? r.MODAL),
+          default_sell_price: read('HARGA_JUAL', r.HARGA_JUAL ?? r.HARGA_JUAL_STANDAR),
           big_unit: String(r.SATUAN_BESAR || '').trim().toUpperCase(),
-          big_factor: Number(r.ISI_SATUAN_BESAR || r.ISI_PER_SATUAN || 0) || 0,
-          big_sell_price: parseOptionalNumber(r.HARGA_JUAL_SATUAN_BESAR ?? r.HARGA_GROSIR ?? r.HARGA_SATUAN_BESAR)
-        });
+          big_factor: read('ISI_SATUAN_BESAR', r.ISI_SATUAN_BESAR ?? r.ISI_PER_SATUAN) ?? 0,
+          big_sell_price: read('HARGA_JUAL_SATUAN_BESAR', r.HARGA_JUAL_SATUAN_BESAR ?? r.HARGA_GROSIR ?? r.HARGA_SATUAN_BESAR)
+        };
+        if (before === errors.length) skuMap.set(sku, item);
       });
+      reportImportErrors('item-import-errors', errors);
 
       pendingImportRows = Array.from(skuMap.values());
 
       if (pendingImportRows.length === 0) {
-        showToast('Tidak ada baris valid. Pastikan kolom SKU dan NAMA_BARANG terisi.', 'error');
+        if (!errors.length) showToast('Tidak ada baris valid. Pastikan kolom SKU dan NAMA_BARANG terisi.', 'error');
         document.getElementById('import-preview-wrapper').classList.add('hidden');
         document.getElementById('btn-run-import').disabled = true;
         return;
@@ -1517,7 +1752,11 @@ function onRecapModeChange() {
   loadRecapData();
 }
 
+let recapRequest = 0;
 async function loadRecapData() {
+  const request = ++recapRequest;
+  recapState.suppliers = [];
+  recapState.divisions = [];
   const monthInput = document.getElementById('recap-month');
   if (!monthInput.value) {
     monthInput.value = getLocalDateString().substring(0, 7);
@@ -1531,19 +1770,11 @@ async function loadRecapData() {
   closeRecapDetail();
 
   try {
-    let query = companyRead('transaction_items', '*, items(sku, name, base_unit, avg_cost), transactions!inner(id, reference_no, transaction_date, type, partner_id, partners(id, name, type))')
-      .in('transaction_type', ['IN', 'OUT']);
-
-    if (mode === 'MONTH' && monthVal) {
-      const [y, m] = monthVal.split('-');
-      const lastDay = new Date(Number(y), Number(m), 0).getDate();
-      query = query
-        .gte('transactions.transaction_date', `${monthVal}-01`)
-        .lte('transactions.transaction_date', `${monthVal}-${String(lastDay).padStart(2, '0')}`);
-    }
-
-    const { data, error } = await query;
-    if (error) throw error;
+    const data = await fetchAllPaged(() => filterMonth(companyRead('transaction_items',
+      'transaction_type, item_id, base_qty, subtotal, items(sku, name, base_unit, avg_cost), transactions!inner(id, transaction_date, partner_id, partners(name))')
+      .in('transaction_type', ['IN', 'OUT']), mode === 'MONTH' ? monthVal : '', 'transactions.transaction_date')
+      .order('created_at'));
+    if (request !== recapRequest) return;
 
     recapState.rawItems = data || [];
     processAndRenderRecap();
@@ -1714,27 +1945,25 @@ function exportRecapDetailCSV() {
 // ==========================================
 let priceAnalysisList = [];
 
+let analysisRequest = 0;
 async function loadPriceAnalysis() {
+  const request = ++analysisRequest;
+  priceAnalysisList = [];
   const tbody = document.getElementById('price-analysis-body');
   tbody.innerHTML = '<tr><td colspan="6" class="p-6 text-center font-mono text-swiss-muted">Menganalisa riwayat harga beli...</td></tr>';
   closePriceDetail();
 
   try {
     const rangeVal = document.getElementById('filter-price-range')?.value || '30';
-    let query = companyRead('transaction_items', '*, items(id, sku, name, base_unit), transactions!inner(reference_no, transaction_date, type, partner_id, partners(id, name))')
-      .eq('transaction_type', 'IN')
-      .gt('subtotal', 0)
-      .gt('base_qty', 0);
-
-    if (rangeVal !== 'ALL') {
-      const cutoff = new Date();
-      cutoff.setDate(cutoff.getDate() - Number(rangeVal));
-      const cutoffStr = cutoff.toISOString().split('T')[0];
-      query = query.gte('transactions.transaction_date', cutoffStr);
-    }
-
-    const { data, error } = await query;
-    if (error) throw error;
+    const cutoff = new Date();
+    if (rangeVal !== 'ALL') cutoff.setDate(cutoff.getDate() - Number(rangeVal));
+    const data = await fetchAllPaged(() => {
+      const query = companyRead('transaction_items',
+        'input_qty, input_unit, base_qty, unit_price, subtotal, created_at, items(id, sku, name, base_unit), transactions!inner(reference_no, transaction_date, partner_id, partners(name))')
+        .eq('transaction_type', 'IN').gt('subtotal', 0).gt('base_qty', 0).order('created_at');
+      return rangeVal === 'ALL' ? query : query.gte('transactions.transaction_date', getLocalDateString(cutoff));
+    });
+    if (request !== analysisRequest) return;
 
     const rows = (data || []).sort((a, b) => {
       const da = a.transactions?.transaction_date || '';
@@ -2133,7 +2362,14 @@ function onProfitModeChange() {
   loadProfitAnalysis();
 }
 
+function historicalCost(detail) {
+  return Number(detail.cost_price ?? detail.items?.avg_cost ?? 0);
+}
+
+let profitRequest = 0;
 async function loadProfitAnalysis() {
+  const request = ++profitRequest;
+  profitState = { byItem: [], byPartner: [] };
   const monthInput = document.getElementById('profit-month');
   if (!monthInput) return;
   if (!monthInput.value) {
@@ -2147,20 +2383,11 @@ async function loadProfitAnalysis() {
   document.getElementById('profit-by-partner-body').innerHTML = '<tr><td colspan="4" class="p-4 text-center font-mono text-swiss-muted">Menghitung laba...</td></tr>';
 
   try {
-    let query = companyRead('transaction_items', '*, items(sku, name, base_unit, avg_cost), transactions!inner(id, transaction_date, partner_id, partners(id, name))')
-      .eq('transaction_type', 'OUT')
-      .gt('subtotal', 0);
-
-    if (mode === 'MONTH' && monthVal) {
-      const [y, m] = monthVal.split('-');
-      const lastDay = new Date(Number(y), Number(m), 0).getDate();
-      query = query
-        .gte('transactions.transaction_date', `${monthVal}-01`)
-        .lte('transactions.transaction_date', `${monthVal}-${String(lastDay).padStart(2, '0')}`);
-    }
-
-    const { data, error } = await query;
-    if (error) throw error;
+    const data = await fetchAllPaged(() => filterMonth(companyRead('transaction_items',
+      'item_id, base_qty, subtotal, cost_price, items(sku, name, base_unit, avg_cost), transactions!inner(transaction_date, partner_id, partners(name))')
+      .eq('transaction_type', 'OUT').gt('subtotal', 0), mode === 'MONTH' ? monthVal : '', 'transactions.transaction_date')
+      .order('created_at'));
+    if (request !== profitRequest) return;
 
     let totalRev = 0;
     let totalCogs = 0;
@@ -2174,7 +2401,7 @@ async function loadProfitAnalysis() {
 
       const qty = Math.abs(Number(r.base_qty) || 0);
       const rev = Number(r.subtotal) || 0;
-      const unitCost = Number(r.cost_price) > 0 ? Number(r.cost_price) : (Number(item.avg_cost) || 0);
+      const unitCost = historicalCost(r);
       const cogs = qty * unitCost;
       const gross = rev - cogs;
 
@@ -2593,26 +2820,32 @@ function downloadSOBlankSheet() {
 function handleSOExcelUpload(event) {
   const file = event.target.files[0];
   if (!file) return;
+  const owner = getSODraftKey();
+  if (!owner || owner !== soDraftOwner) return showToast('Buka ulang Stock Opname untuk memuat draf aktif.', 'error');
+  reportImportErrors('so-import-errors', []);
 
   const reader = new FileReader();
   reader.onload = (e) => {
+    if (owner !== getSODraftKey() || owner !== soDraftOwner) return;
     try {
       const data = new Uint8Array(e.target.result);
-      const workbook = XLSX.read(data, { type: 'array' });
+      const workbook = XLSX.read(data, { type: 'array', raw: true });
       const firstSheet = workbook.Sheets[workbook.SheetNames[0]];
       const rawRows = XLSX.utils.sheet_to_json(firstSheet, { defval: '' });
 
       const skuToItem = new Map(state.items.map(i => [i.sku.toUpperCase(), i]));
       let loadedCount = 0;
 
-      rawRows.forEach(raw => {
+      const errors = [];
+      rawRows.forEach((raw, index) => {
         const r = normalizeRowKeys(raw);
         const sku = String(r.SKU || '').trim().toUpperCase();
         const item = skuToItem.get(sku);
         if (!item) return;
 
-        const phys = parseOptionalNumber(r.STOK_FISIK ?? r.FISIK ?? r.QTY_FISIK);
-        if (phys === null) return;
+        const line = (raw.__rowNum__ ?? index + 1) + 1;
+        const phys = importNumber(r.STOK_FISIK ?? r.FISIK ?? r.QTY_FISIK, 'STOK_FISIK', line, errors);
+        if (!Number.isFinite(phys)) return;
 
         soDraft.counts[item.id] = {
           qty: phys,
@@ -2621,7 +2854,9 @@ function handleSOExcelUpload(event) {
         loadedCount++;
       });
 
+      reportImportErrors('so-import-errors', errors);
       if (loadedCount === 0) {
+        if (errors.length) return;
         return showToast('Tidak ada angka STOK_FISIK yang cocok dengan SKU master.', 'error');
       }
 
@@ -2782,7 +3017,7 @@ function renderDashboardChart() {
   const inCounts = keys.map(() => 0);
   const outCounts = keys.map(() => 0);
 
-  (state.transactions || []).forEach(tx => {
+  (state.dashboardTransactions || []).forEach(tx => {
     const dt = tx.transaction_date || '';
     const key = dashChartMode === '6M' ? dt.substring(0, 7) : dt.substring(0, 10);
     const idx = keys.indexOf(key);
@@ -3030,7 +3265,7 @@ function buildCommandList(query) {
     { group: 'Navigasi Cepat', label: '02 / Transaksi & Nota', meta: 'Masuk, Keluar, Opname', run: () => { switchTab('transactions'); closeCommandPalette(); } },
     { group: 'Navigasi Cepat', label: '03 / Master Barang', meta: 'Kelola SKU & Satuan', run: () => { switchTab('items'); closeCommandPalette(); } },
     { group: 'Navigasi Cepat', label: '04 / Stock Opname', meta: 'Blind Count & Draft', run: () => { switchTab('stockopname'); loadStockOpname(); closeCommandPalette(); } },
-    { group: 'Navigasi Cepat', label: '05 / Kartu Stok & Arsip', meta: 'Mutasi & Foto Nota', run: () => { switchTab('reports'); loadStockCard(); renderReceiptGallery(); closeCommandPalette(); } },
+    { group: 'Navigasi Cepat', label: '05 / Kartu Stok & Arsip', meta: 'Mutasi & Foto Nota', run: () => { switchTab('reports'); closeCommandPalette(); } },
     { group: 'Navigasi Cepat', label: '06 / Rekap Divisi & Supplier', meta: 'Belanja & Pemakaian', run: () => { switchTab('recap'); loadRecapData(); closeCommandPalette(); } },
     { group: 'Navigasi Cepat', label: '07 / Analisa Harga', meta: 'Bandingkan Supplier', run: () => { switchTab('prices'); loadPriceAnalysis(); closeCommandPalette(); } },
     { group: 'Navigasi Cepat', label: '08 / Harga & Laba', meta: 'Kontrak & Margin', run: () => { switchTab('pricing'); loadPricingAndProfit(); closeCommandPalette(); } },
@@ -4181,17 +4416,24 @@ async function exportARCSV() {
   if (!canViewPrices()) return showToast('Anda tidak memiliki izin ekspor nilai transaksi.', 'error');
   const companyId = requireCompanyId();
   if (!companyId || !arCanAccess()) return;
-  const openRows = [];
+  const byId = new Map();
   try {
     for (let offset = 0; ; offset += AR_PAGE_SIZE) {
-      const rows = offset === arOffset ? arCache : (await getARPage(companyId, offset)).rows.map(arRow);
+      const { rows } = await getARPage(companyId, offset);
       if (getActiveCompanyId() !== companyId) return;
-      openRows.push(...rows.filter(x => x._remaining > 0));
+      const previousSize = byId.size;
+      for (const raw of rows) {
+        const row = arRow(raw);
+        if (row.id == null) throw new Error('ID nota tidak tersedia.');
+        byId.set(row.id, row);
+      }
       if (rows.length < AR_PAGE_SIZE) break;
+      if (previousSize === byId.size) throw new Error('Halaman piutang berulang. Silakan coba lagi.');
     }
   } catch (err) {
     return showToast('Gagal ekspor piutang: ' + err.message, 'error');
   }
+  const openRows = Array.from(byId.values()).filter(row => row._remaining > 0);
   if (openRows.length === 0) return showToast('Tidak ada piutang aktif untuk diexport.');
 
   const header = ['No Nota', 'Tanggal', 'Instansi / Customer', 'Jatuh Tempo', 'Total Nota', 'Terbayar', 'Sisa Piutang', 'Status'];
@@ -4257,12 +4499,12 @@ function applySupplyBranding(company) {
 
   // Sinkronkan ke state.settings agar applyWhiteLabel() & upload Drive ikut data companies
   state.settings = {
-    ...(state.settings || {}),
     company_name: name,
-    subtitle: subtitle,
-    address: b.address || state.settings?.address || '',
-    gdrive_script_url: integ.supply_drive_webhook || state.settings?.gdrive_script_url || '',
-    gdrive_secret_key: integ.supply_drive_secret || state.settings?.gdrive_secret_key || ''
+    subtitle,
+    address: b.address || '',
+    admin_wa: b.admin_wa || '',
+    gdrive_script_url: integ.supply_drive_webhook || '',
+    gdrive_secret_key: integ.supply_drive_secret || ''
   };
 
   // Warna aksen dinamis dari companies.branding.primary_color
@@ -4362,7 +4604,7 @@ async function preloadSupplyBranding() {
       p_domain: isCustomDomain ? host : null
     });
     const comp = Array.isArray(data) ? data[0] : data;
-    if (comp?.id && comp.features?.supply_enabled) {
+    if (!state.company && comp?.id && comp.features?.supply_enabled) {
       state.preloadedCompany = comp;
       applySupplyBranding(comp);
     }
@@ -4561,74 +4803,46 @@ function generateNextSku(categoryId) {
 window._supplyBooted = false;
 window._itemsRenderLimit = 50;
 
-// 1) Smart Reload: hanya tarik tabel yang relevan dengan tab yang sedang dibuka
+let dataRequest = 0;
 async function loadAllData(forceFull = false) {
+  const request = ++dataRequest;
+  const companyId = requireCompanyId();
+  if (!companyId) return;
   document.body.classList.toggle('hide-prices', !canViewPrices());
+  const isOpen = id => !document.getElementById('tab-' + id).classList.contains('hidden');
+  const full = forceFull || !window._supplyBooted || !(isOpen('items') || isOpen('transactions') || isOpen('stockopname'));
+  const reloadTransactions = full || !isOpen('items');
   try {
-    const isTabOpen = (id) => {
-      const el = document.getElementById(id);
-      return Boolean(el && !el.classList.contains('hidden'));
-    };
-
-    const onTxOrSO = isTabOpen('tab-transactions') || isTabOpen('tab-stockopname');
-    const onItems = isTabOpen('tab-items');
-    const isBoot = !window._supplyBooted || forceFull;
-
-    if (!isBoot && onTxOrSO) {
-      // Hemat bandwidth: simpan/hapus transaksi hanya mengubah stok barang & daftar transaksi
-      const [itemRes, txRes] = await Promise.all([
-        companyRead('items', '*, categories(name), item_units(*)').order('name'),
-        companyRead('transactions', '*, partners(name, type)').order('transaction_date', { ascending: false }).order('created_at', { ascending: false }).limit(120)
-      ]);
-      setItemsAndRefreshCart(itemRes);
-      state.transactions = txRes.data || [];
-      renderDashboard();
-      renderItemsTable();
-      renderTransactionsTable();
-      return;
+    const [items, categories, partners, prices, dashboard] = await Promise.all([
+      fetchAllPaged(() => companyRead('items', 'id, sku, name, category_id, base_unit, min_stock, current_stock, location, avg_cost, default_sell_price, categories(name), item_units(unit_name, conversion_factor, sell_price)').order('name')),
+      (full || isOpen('items')) && fetchAllPaged(() => companyRead('categories', 'id, name, code_prefix').order('name')),
+      full && fetchAllPaged(() => companyRead('partners', 'id, name, type, phone').order('name')),
+      full && fetchAllPaged(() => companyRead('partner_prices',
+        'id, partner_id, item_id, unit_name, custom_price, notes, partners(name, type), items(sku, name, base_unit, avg_cost, default_sell_price, item_units(unit_name, conversion_factor, sell_price))')
+        .order('updated_at', { ascending: false })),
+      reloadTransactions && fetchDashboardData(),
+      reloadTransactions && loadTransactionHistory(),
+      isOpen('reports') && loadReceiptGallery()
+    ]);
+    if (request !== dataRequest || getActiveCompanyId() !== companyId) return;
+    if (categories) state.categories = categories;
+    if (partners) state.partners = partners;
+    if (prices) state.partnerPrices = prices;
+    if (dashboard) {
+      state.dashboardTransactions = dashboard.activity;
+      state.recentTransactions = dashboard.recent;
     }
-
-    if (!isBoot && onItems) {
-      // Hemat bandwidth: tambah/edit/import barang tidak perlu menarik ulang transaksi & partner
-      const [catRes, itemRes] = await Promise.all([
-        companyRead('categories', '*').order('name'),
-        companyRead('items', '*, categories(name), item_units(*)').order('name')
-      ]);
-      state.categories = catRes.data || [];
-      setItemsAndRefreshCart(itemRes);
-      renderDashboard();
-      renderItemsTable();
-      populateDropdowns();
-      return;
-    }
-
-    // Boot awal atau tab Master/Pricing/Settings: tarik lengkap (lewati app_settings jika company sudah termuat)
-    const queries = [
-      state.company ? Promise.resolve({ data: null }) : db.from('app_settings').select('*').eq('id', 1).single(),
-      companyRead('categories', '*').order('name'),
-      companyRead('partners', '*').order('name'),
-      companyRead('items', '*, categories(name), item_units(*)').order('name'),
-      companyRead('transactions', '*, partners(name, type)').order('transaction_date', { ascending: false }).order('created_at', { ascending: false }).limit(120),
-      companyRead('partner_prices', '*, partners(name, type), items(sku, name, base_unit, avg_cost, default_sell_price, item_units(*))').order('updated_at', { ascending: false })
-    ];
-
-    const [setRes, catRes, partRes, itemRes, txRes, ppRes] = await Promise.all(queries);
-    if (setRes.data && !state.company) state.settings = setRes.data;
-    state.categories = catRes.data || [];
-    state.partners = partRes.data || [];
-    setItemsAndRefreshCart(itemRes);
-    state.transactions = txRes.data || [];
-    state.partnerPrices = ppRes.data || [];
+    setItemsAndRefreshCart({ data: items });
     window._supplyBooted = true;
-
-    applyWhiteLabel();
+    if (full) {
+      applyWhiteLabel();
+      renderMasterData();
+    }
     renderDashboard();
-    renderMasterData();
     renderItemsTable();
-    renderTransactionsTable();
-    populateDropdowns();
+    if (full || categories) populateDropdowns();
   } catch (err) {
-    showToast('Gagal memuat data: ' + err.message, 'error');
+    if (request === dataRequest) showToast('Gagal memuat data: ' + err.message, 'error');
   }
 }
 
@@ -4777,6 +4991,7 @@ function injectShippingControls() {
     firstGrid.parentNode.insertBefore(box, firstGrid.nextSibling);
   }
 
+  document.getElementById('tx-shipping-cost').addEventListener('input', recalcGrandTotal);
   typeSelect.addEventListener('change', toggleShippingFormBox);
   toggleShippingFormBox();
 }
@@ -4824,6 +5039,30 @@ function injectLembagaExportBtn() {
   }
 }
 
+// Paginasikan rincian secara langsung agar satu nota dengan >1.000 barang juga lengkap.
+async function fetchExportNotes(type, month) {
+  const sale = type === 'OUT';
+  const costs = sale ? 'cost_price, conversion_factor, items(name, base_unit, avg_cost)' : 'items(name, base_unit)';
+  const header = 'id, transaction_date, created_at, reference_no, shipping_cost, shipping_note, partners(name)';
+  const details = await fetchAllPaged(() => filterMonth(companyRead('transaction_items',
+    `input_qty, input_unit, base_qty, subtotal, ${costs}, transactions!inner(${header}${sale ? ', payment_status' : ''})`)
+    .eq('transactions.type', type), month, 'transactions.transaction_date').order('created_at'));
+  const notes = new Map();
+  for (const { transactions: tx, ...detail } of details) {
+    if (!notes.has(tx.id)) notes.set(tx.id, { ...tx, transaction_items: [], transaction_payments: [] });
+    notes.get(tx.id).transaction_items.push(detail);
+  }
+  if (sale && notes.size) {
+    const payments = await fetchAllPaged(() => filterMonth(companyRead('transaction_payments',
+      'transaction_id, payment_date, transactions!inner(transaction_date)')
+      .eq('transactions.type', type), month, 'transactions.transaction_date').order('payment_date'));
+    for (const payment of payments) notes.get(payment.transaction_id)?.transaction_payments.push(payment);
+  }
+  return Array.from(notes.values()).sort((a, b) =>
+    a.transaction_date.localeCompare(b.transaction_date) ||
+    (a.created_at || '').localeCompare(b.created_at || '') || String(a.id).localeCompare(String(b.id)));
+}
+
 async function exportRekapLembagaXLSX() {
   if (!canViewPrices()) return showToast('Anda tidak memiliki izin ekspor nilai transaksi.', 'error');
   if (typeof XLSX === 'undefined') {
@@ -4837,23 +5076,7 @@ async function exportRekapLembagaXLSX() {
     const mode = document.getElementById('recap-period-mode')?.value || 'MONTH';
     const monthVal = document.getElementById('recap-month')?.value || getLocalDateString().substring(0, 7);
 
-    let query = companyRead('transactions', '*, partners(id, name, type), transaction_items(*, items(sku, name, base_unit, avg_cost)), transaction_payments(payment_date, amount)')
-      .eq('type', 'OUT')
-      .order('transaction_date', { ascending: true })
-      .order('created_at', { ascending: true });
-
-    if (mode === 'MONTH' && monthVal) {
-      const [y, m] = monthVal.split('-');
-      const lastDay = new Date(Number(y), Number(m), 0).getDate();
-      query = query
-        .gte('transaction_date', `${monthVal}-01`)
-        .lte('transaction_date', `${monthVal}-${String(lastDay).padStart(2, '0')}`);
-    }
-
-    const { data, error } = await query;
-    if (error) throw error;
-
-    const txList = (data || []).filter(tx => (tx.transaction_items || []).length > 0);
+    const txList = await fetchExportNotes('OUT', mode === 'MONTH' ? monthVal : '');
     if (txList.length === 0) {
       return showToast('Tidak ada transaksi keluar pada periode ini.', 'error');
     }
@@ -4910,7 +5133,7 @@ async function exportRekapLembagaXLSX() {
             const jumlahJual = Math.round(Number(d.subtotal) || 0);
             const hargaJual = vol > 0 ? Math.round(jumlahJual / vol) : 0;
 
-            const unitCostBase = Number(d.cost_price) > 0 ? Number(d.cost_price) : (Number(item.avg_cost) || 0);
+            const unitCostBase = historicalCost(d);
             const baseQty = Math.abs(Number(d.base_qty) || (vol * (Number(d.conversion_factor) || 1)));
             const jumlahHpp = Math.round(baseQty * unitCostBase);
             const hargaHpp = vol > 0 ? Math.round(jumlahHpp / vol) : 0;
@@ -5002,6 +5225,7 @@ if (typeof resetCart === 'function') {
     const noteEl = document.getElementById('tx-shipping-note');
     if (costEl) costEl.value = '0';
     if (noteEl) noteEl.value = '';
+    recalcGrandTotal();
   };
 }
 
@@ -5010,6 +5234,7 @@ if (typeof onTxTypeChange === 'function') {
   onTxTypeChange = function () {
     _origOnTxTypeShip();
     toggleShippingFormBox();
+    recalcGrandTotal();
   };
 }
 
@@ -5075,25 +5300,7 @@ async function exportRekapNotaBeliXLSX() {
     const mode = document.getElementById('recap-period-mode')?.value || 'MONTH';
     const monthVal = document.getElementById('recap-month')?.value || getLocalDateString().substring(0, 7);
 
-    let query = companyRead('transactions', 'id, reference_no, transaction_date, created_at, partner_id, partners(name), transaction_items(input_qty, input_unit, base_qty, subtotal, items(name, base_unit))')
-      .eq('type', 'IN')
-      .order('transaction_date', { ascending: true })
-      .order('created_at', { ascending: true });
-
-    if (mode === 'MONTH' && monthVal) {
-      const [y, m] = monthVal.split('-');
-      const lastDay = new Date(Number(y), Number(m), 0).getDate();
-      query = query
-        .gte('transaction_date', `${monthVal}-01`)
-        .lte('transaction_date', `${monthVal}-${String(lastDay).padStart(2, '0')}`);
-    }
-
-    const { data, error } = await query;
-    if (error) throw error;
-
-    // Urutkan per tanggal ASC, lalu rapatkan transaksi dari toko yang sama pada tanggal yang sama
-    const txList = (data || [])
-      .filter(tx => (tx.transaction_items || []).length > 0)
+    const txList = (await fetchExportNotes('IN', mode === 'MONTH' ? monthVal : ''))
       .sort((a, b) => {
         const dCmp = (a.transaction_date || '').localeCompare(b.transaction_date || '');
         if (dCmp !== 0) return dCmp;
@@ -5111,31 +5318,37 @@ async function exportRekapNotaBeliXLSX() {
     const titleText = `REKAP NOTA ${tahunLabel} (ATK)`;
 
     const aoa = [
-      [titleText, '', '', '', '', '', ''],
-      ['Tanggal', 'Nama Barang', 'Volume', 'Satuan', 'Harga', 'Jumlah', 'TOKO']
+      [titleText],
+      ['Tanggal', 'Nama Barang', 'Volume', 'Satuan', 'Harga', 'Jumlah', 'TOKO', 'No. Bukti',
+        'Subtotal Barang', 'Ongkir', 'Keterangan Ongkir', 'Total Akhir']
     ];
 
-    let grandTotal = 0;
+    let totalGoods = 0, totalShipping = 0;
     const flatRows = [];
 
     txList.forEach(tx => {
       const tglLabel = formatTanggalIndoPad(tx.transaction_date);
       const tokoName = (tx.partners?.name || '').trim() || '-';
 
-      (tx.transaction_items || []).forEach(d => {
+      const subtotal = tx.transaction_items.reduce((sum, d) => sum + Number(d.subtotal || 0), 0);
+      const shipping = Number(tx.shipping_cost) || 0;
+      totalGoods += subtotal;
+      totalShipping += shipping;
+      tx.transaction_items.forEach((d, index) => {
         const item = d.items || {};
         const vol = Number(d.input_qty) || Math.abs(Number(d.base_qty) || 0);
         const satuan = String(d.input_unit || item.base_unit || 'pcs').toLowerCase();
-        const jumlah = Math.round(Number(d.subtotal) || 0);
+        const jumlah = Number(d.subtotal) || 0;
         const harga = vol > 0 ? Math.round(jumlah / vol) : 0;
 
-        grandTotal += jumlah;
         flatRows.push({ tgl: tglLabel, toko: tokoName });
-        aoa.push([tglLabel, item.name || '-', vol, satuan, harga, jumlah, tokoName]);
+        // Biaya per nota hanya muncul satu kali, bukan pada setiap baris barang.
+        const totals = index === 0 ? [subtotal, shipping, tx.shipping_note || '', subtotal + shipping] : [];
+        aoa.push([tglLabel, item.name || '-', vol, satuan, harga, jumlah, tokoName, tx.reference_no, ...totals]);
       });
     });
 
-    aoa.push(['', 'TOTAL PEMBELIAN', '', '', '', grandTotal, '']);
+    aoa.push(['', 'TOTAL PEMBELIAN', '', '', '', totalGoods, '', '', totalGoods, totalShipping, '', totalGoods + totalShipping]);
 
     const ws = XLSX.utils.aoa_to_sheet(aoa);
     ws['!cols'] = [
@@ -5145,11 +5358,11 @@ async function exportRekapNotaBeliXLSX() {
       { wch: 10 }, // Satuan
       { wch: 16 }, // Harga
       { wch: 18 }, // Jumlah
-      { wch: 24 }  // TOKO
+      { wch: 24 }, { wch: 20 }, { wch: 20 }, { wch: 16 }, { wch: 30 }, { wch: 20 }
     ];
 
-    // Auto-merge judul (A1:G1), kolom Tanggal (A), dan kolom TOKO (G) yang berurutan sama
-    const merges = [{ s: { r: 0, c: 0 }, e: { r: 0, c: 6 } }];
+    // Auto-merge judul (A1:L1), kolom Tanggal (A), dan kolom TOKO (G) yang berurutan sama
+    const merges = [{ s: { r: 0, c: 0 }, e: { r: 0, c: 11 } }];
     const startRow = 2; // Data dimulai di index 2 (baris 3 Excel)
 
     const addColumnMerges = (colIdx, key) => {
@@ -5175,12 +5388,11 @@ async function exportRekapNotaBeliXLSX() {
     addColumnMerges(6, 'toko');
     ws['!merges'] = merges;
 
-    // Format Rupiah di kolom E (Harga) dan F (Jumlah)
     Object.keys(ws).forEach(addr => {
       if (addr.startsWith('!')) return;
       const col = addr.replace(/\d+/g, '');
-      if ((col === 'E' || col === 'F') && typeof ws[addr].v === 'number') {
-        ws[addr].z = '"Rp "#,##0';
+      if (['E', 'F', 'I', 'J', 'L'].includes(col) && typeof ws[addr].v === 'number') {
+        ws[addr].z = Number.isInteger(ws[addr].v) ? '"Rp "#,##0' : '"Rp "#,##0.00';
       }
     });
 
@@ -5334,25 +5546,16 @@ async function startEditTransaction(txId) {
       row.dataset.editDetail = '1';
       const sel = row.querySelector('select.cart-item');
       sel.value = d.item_id || '';
+      row.dataset.priceItemId = sel.value;
+      row.dataset.historicalUnit = d.input_unit || 'PCS';
+      row.dataset.historicalFactor = String(Number(d.conversion_factor) || 1);
       onCartItemChange(row.id);
 
       const qtyInput = row.querySelector('.cart-qty');
       qtyInput.value = d.input_qty ?? d.base_qty ?? 1;
 
-      const unitSel = row.querySelector('.cart-unit');
-      const factor = Number(d.conversion_factor) || 1;
-      const unitName = d.input_unit || 'PCS';
-      const targetVal = `${factor}|${unitName}`;
-      if (!Array.from(unitSel.options).some(o => o.value === targetVal)) {
-        const opt = document.createElement('option');
-        opt.value = targetVal;
-        opt.textContent = `${unitName} (x${factor})`;
-        unitSel.appendChild(opt);
-      }
-      unitSel.value = targetVal;
-
-      // Set subtotal terakhir agar tidak tertimpa auto-fill harga
-      row.querySelector('.cart-subtotal').value = Math.round(Number(d.subtotal) || 0);
+      row.querySelector('.cart-subtotal').value = d.subtotal ?? 0;
+      recalcRow(row.id, false);
     });
   }
 
@@ -5383,8 +5586,8 @@ function cancelEditTransaction() {
   if (saveBtn) saveBtn.textContent = 'Simpan Transaksi';
 
   document.getElementById('tx-date').value = getLocalDateString();
-  onTxTypeChange();
   resetCart();
+  onTxTypeChange();
 }
 
 async function updateExistingTransaction(txId) {
@@ -5438,7 +5641,8 @@ window.applyRefSellPrice = function (priceVal) {
 };
 
 async function loadItemSellPriceHistory(itemId) {
-  if (!canViewPrices()) return;
+  if (!canViewPrices() || document.getElementById('item-id').value !== (itemId || '')) return;
+  const generation = itemModalGeneration;
   const box = ensureItemPriceRefBox();
   if (!box) return;
 
@@ -5462,6 +5666,7 @@ async function loadItemSellPriceHistory(itemId) {
       .order('created_at', { ascending: false })
       .limit(15);
 
+    if (generation !== itemModalGeneration) return;
     if (error) throw error;
 
     const itemObj = (state.items || []).find(i => i.id === itemId);
@@ -5536,6 +5741,7 @@ async function loadItemSellPriceHistory(itemId) {
       <div>${listHtml}</div>
     `;
   } catch (err) {
+    if (generation !== itemModalGeneration) return;
     box.innerHTML = `
       <div class="font-mono text-[10px] text-red-600">
         Gagal memuat referensi harga: ${escapeHtml(err.message)}
@@ -5577,7 +5783,7 @@ function loadPartnerLastPrices(partnerId, forceRefresh = false) {
   }
   const request = fetchPartnerPrices(partnerId).then(map => {
     if (pending[partnerId] === request && map) window._partnerLastPrices[partnerId] = map;
-    return map || {};
+    return map;
   }).finally(() => {
     if (pending[partnerId] === request) delete pending[partnerId];
   });
@@ -5587,13 +5793,11 @@ function loadPartnerLastPrices(partnerId, forceRefresh = false) {
 
 async function fetchPartnerPrices(partnerId) {
   try {
-    const { data, error } = await companyRead('transaction_items', 'item_id, unit_price, base_qty, subtotal, created_at, transactions!inner(partner_id, type, transaction_date, reference_no)')
+    const data = await fetchAllPaged(() => companyRead('transaction_items',
+      'item_id, unit_price, base_qty, subtotal, created_at, transactions!inner(transaction_date)')
       .eq('transactions.partner_id', partnerId)
       .eq('transactions.type', 'OUT')
-      .order('created_at', { ascending: false })
-      .limit(300);
-
-    if (error) throw error;
+      .order('created_at', { ascending: false }));
 
     // Urutkan berdasarkan tanggal nota terbaru, lalu created_at terbaru
     const sorted = (data || []).sort((a, b) => {
@@ -5614,8 +5818,7 @@ async function fetchPartnerPrices(partnerId) {
       if (unitPrice > 0) {
         priceMap[r.item_id] = {
           unitPrice,
-          date: (r.transactions?.transaction_date || '').substring(0, 10),
-          refNo: r.transactions?.reference_no || ''
+          date: (r.transactions?.transaction_date || '').substring(0, 10)
         };
       }
     }
@@ -5645,7 +5848,7 @@ function setRowPriceHint(row, text) {
 }
 
 function clearPartnerPrice(row) {
-  delete row.dataset.partnerUnitPrice;
+  row.dataset.priceVersion = String(Number(row.dataset.priceVersion || 0) + 1);
   setRowPriceHint(row, '');
 }
 
@@ -5657,44 +5860,39 @@ document.getElementById('cart-rows').addEventListener('input', event => {
 });
 
 function canRecallPrice(partnerId, sequence) {
-  return partnerId && sequence === partnerPriceSequence && !window._editingTxId &&
+  return partnerId && sequence === partnerPriceSequence &&
     document.getElementById('tx-type').value === 'OUT' &&
     document.getElementById('tx-partner').value === partnerId;
 }
 
-function applyPartnerPriceToRow(row, info) {
-  if (!info || row.dataset.manualPrice === '1') return;
-  row.dataset.partnerUnitPrice = String(info.unitPrice);
-  setRowPriceHint(row, `★ Harga terakhir instansi (${formatRupiah(Math.round(info.unitPrice))}/satuan • ${info.date})`);
-  autoFillRowPrice(row.id);
-}
-
-async function refreshPartnerPrices() {
-  const sequence = ++partnerPriceSequence;
-  const partnerId = document.getElementById('tx-partner').value;
+function refreshPartnerPrices() {
+  partnerPriceSequence++;
   const rows = document.querySelectorAll('#cart-rows .cart-row');
   for (const row of rows) {
     clearPartnerPrice(row);
-    if (!window._editingTxId) autoFillRowPrice(row.id);
+    if (!row.dataset.historicalUnit) autoFillRowPrice(row.id);
   }
-  if (!canRecallPrice(partnerId, sequence)) return;
-  const map = await loadPartnerLastPrices(partnerId);
-  if (!canRecallPrice(partnerId, sequence)) return;
-  for (const row of rows) {
-    if (row.isConnected) applyPartnerPriceToRow(row, map[row.querySelector('.cart-item').value]);
-  }
+  return Promise.all(Array.from(rows, recallRowPrice));
 }
 
 async function recallRowPrice(row) {
   const sequence = partnerPriceSequence;
   const partnerId = document.getElementById('tx-partner').value;
-  if (!canRecallPrice(partnerId, sequence)) return;
+  if (!canRecallPrice(partnerId, sequence) || row.dataset.manualPrice === '1' || row.dataset.historicalUnit) return true;
   const itemId = row.querySelector('.cart-item').value;
-  const map = window._partnerLastPrices[partnerId] || await loadPartnerLastPrices(partnerId);
-  if (canRecallPrice(partnerId, sequence) && row.isConnected &&
-      row.querySelector('.cart-item').value === itemId) {
-    applyPartnerPriceToRow(row, map[itemId]);
+  const unit = row.querySelector('.cart-unit').value;
+  const version = String(Number(row.dataset.priceVersion || 0) + 1);
+  row.dataset.priceVersion = version;
+  if (!itemId) return true;
+  if (contractPrice(itemId, partnerId, unit.split('|')[1]) === null) {
+    const map = window._partnerLastPrices[partnerId] || await loadPartnerLastPrices(partnerId);
+    if (!map) return false;
   }
+  if (!canRecallPrice(partnerId, sequence) || !row.isConnected ||
+      row.dataset.priceVersion !== version || row.querySelector('.cart-item').value !== itemId ||
+      row.querySelector('.cart-unit').value !== unit) return false;
+  autoFillRowPrice(row.id);
+  return true;
 }
 
 // ==========================================
@@ -5723,12 +5921,10 @@ async function copyInTransaction(txId) {
   showToast(`Menyalin barang dari ${tx.reference_no}...`);
 
   // Hemat egress: ambil kolom rincian yang diperlukan saja
-  const { data: details, error } = await companyRead('transaction_items', 'item_id, input_qty, input_unit, conversion_factor, base_qty')
-    .eq('transaction_id', txId)
-    .order('created_at', { ascending: true });
+  const details = await fetchAllPaged(() => companyRead('transaction_items', 'item_id, input_qty, input_unit, conversion_factor, base_qty')
+    .eq('transaction_id', txId).order('created_at'));
 
   if (window._editingTxId) return showToast('Penyalinan dibatalkan karena Mode Edit aktif.', 'error');
-  if (error) return showToast('Gagal mengambil rincian nota: ' + error.message, 'error');
   if (!details || details.length === 0) return showToast('Nota ini tidak memiliki rincian barang.', 'error');
 
   const typeEl = document.getElementById('tx-type');
@@ -5745,10 +5941,11 @@ async function copyInTransaction(txId) {
     // Jika sudah di mode KELUAR (gabung beberapa toko), hapus baris kosong saja
     container.querySelectorAll('.cart-row').forEach(r => {
       const sel = r.querySelector('select.cart-item');
-      if (!sel || !sel.value) r.remove();
+      if (!sel?.value && !r.dataset.missingItem && !r.dataset.ocrFile) r.remove();
     });
   }
 
+  let missing = 0;
   details.forEach(d => {
     addCartRow();
     const row = container.lastElementChild;
@@ -5756,7 +5953,13 @@ async function copyInTransaction(txId) {
 
     const sel = row.querySelector('select.cart-item');
     sel.value = d.item_id || '';
-    if (typeof onCartItemChange === 'function') onCartItemChange(row.id);
+    if (!sel.value || !state.items.some(item => item.id === d.item_id)) {
+      missing++;
+      markMissingItem(row);
+      row.querySelector('.cart-qty').value = d.input_qty ?? Math.abs(d.base_qty);
+      return;
+    }
+    onCartItemChange(row.id);
 
     const qtyInput = row.querySelector('.cart-qty');
     const qtyVal = Number(d.input_qty ?? Math.abs(d.base_qty)) || 1;
@@ -5777,6 +5980,7 @@ async function copyInTransaction(txId) {
     }
 
     recalcRow(row.id);
+    recallRowPrice(row);
   });
   recalcGrandTotal();
 
@@ -5797,7 +6001,9 @@ async function copyInTransaction(txId) {
     if (typeof recalcGrandTotal === 'function') recalcGrandTotal();
   }, 200);
 
-  showToast(`+${details.length} barang dari ${tx.reference_no} masuk ke keranjang Keluar. Hapus/edit qty yang tidak dikirim.`);
+  showToast(missing
+    ? `${details.length - missing} barang disalin, ${missing} barang tidak ditemukan di Master — periksa baris merah.`
+    : `${details.length} barang dari ${tx.reference_no} disalin ke keranjang Keluar.`, missing ? 'error' : 'info');
   document.getElementById('tab-transactions')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
 }
 
