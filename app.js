@@ -23,6 +23,12 @@ function formatRupiah(num) {
   return 'Rp ' + Math.round(Number(num) || 0).toLocaleString('id-ID');
 }
 
+function getLocalDateString(date = new Date()) {
+  const month = String(date.getMonth() + 1).padStart(2, '0');
+  const day = String(date.getDate()).padStart(2, '0');
+  return `${date.getFullYear()}-${month}-${day}`;
+}
+
 function escapeHtml(str) {
   return String(str || '').replace(/[&<>"']/g, m => ({
     '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
@@ -149,7 +155,7 @@ async function showApp() {
   document.getElementById('app-screen').classList.remove('hidden');
   document.getElementById('user-email-display').textContent = state.user.email;
 
-  const today = new Date().toISOString().split('T')[0];
+  const today = getLocalDateString();
   document.getElementById('tx-date').value = today;
   document.getElementById('filter-tx-month').value = today.substring(0, 7);
 
@@ -288,7 +294,7 @@ function populateDropdowns() {
 // ==========================================
 function renderDashboard() {
   const lowItems = state.items.filter(i => Number(i.current_stock) <= Number(i.min_stock));
-  const currentMonth = new Date().toISOString().substring(0, 7);
+  const currentMonth = getLocalDateString().substring(0, 7);
   const monthTx = state.transactions.filter(t => (t.transaction_date || '').startsWith(currentMonth));
   const totalValue = state.items.reduce((sum, i) => sum + (Math.max(0, Number(i.current_stock)) * Number(i.avg_cost || 0)), 0);
 
@@ -350,7 +356,7 @@ function onTxTypeChange() {
   else if (type === 'OUT') label.textContent = 'Divisi / Customer';
   else label.textContent = 'Unit / Keterangan (Opsional)';
   updatePartnerDropdown();
-  refreshCartAutoPrices();
+  refreshPartnerPrices();
   document.dispatchEvent(new Event('tx-mode-change'));
 }
 
@@ -369,37 +375,31 @@ function updatePartnerDropdown() {
   if (filtered.some(p => p.id === prevVal)) select.value = prevVal;
 }
 
-document.getElementById('tx-partner').addEventListener('change', () => {
-  refreshCartAutoPrices();
-});
-
-function refreshCartAutoPrices() {
-  document.querySelectorAll('.cart-row').forEach(row => {
-    autoFillRowPrice(row.id);
-  });
-}
+document.getElementById('tx-partner').addEventListener('change', refreshPartnerPrices);
 
 function autoFillRowPrice(rowId) {
   const type = document.getElementById('tx-type').value;
   if (type !== 'OUT') return;
 
   const row = document.getElementById(rowId);
-  if (!row) return;
+  if (!row || row.dataset.manualPrice === '1') return;
   const itemId = row.querySelector('.cart-item').value;
   if (!itemId) return;
 
   const partnerId = document.getElementById('tx-partner').value || null;
   const qty = Number(row.querySelector('.cart-qty').value) || 0;
   const [factor, inputUnit] = row.querySelector('.cart-unit').value.split('|');
-
-  const autoSub = calculateAutoSellSubtotal(itemId, partnerId, qty, inputUnit, factor);
-  if (autoSub > 0) {
-    row.querySelector('.cart-subtotal').value = Math.round(autoSub);
-    recalcGrandTotal();
-  }
+  const recalled = Number(row.dataset.partnerUnitPrice);
+  const autoSub = recalled > 0
+    ? recalled * qty * Number(factor)
+    : calculateAutoSellSubtotal(itemId, partnerId, qty, inputUnit, factor);
+  row.querySelector('.cart-subtotal').value = Math.round(autoSub);
+  recalcGrandTotal();
 }
 
 function resetCart() {
+  partnerPriceSequence++;
+  document.dispatchEvent(new Event('tx-draft-reset'));
   document.getElementById('cart-rows').innerHTML = '';
   document.getElementById('tx-notes').value = '';
   document.getElementById('tx-receipt-file').value = '';
@@ -446,7 +446,10 @@ function addCartRow() {
 
 function removeCartRow(rowId) {
   const rows = document.querySelectorAll('.cart-row');
-  if (rows.length <= 1) return;
+  if (rows.length <= 1) {
+    if (!document.getElementById(rowId)?.dataset.ocrFile) return;
+    addCartRow();
+  }
   document.getElementById(rowId)?.remove();
   recalcGrandTotal();
 }
@@ -454,6 +457,11 @@ function removeCartRow(rowId) {
 function onCartItemChange(rowId) {
   const row = document.getElementById(rowId);
   const itemId = row.querySelector('.cart-item').value;
+  if (row.dataset.priceItemId !== itemId) {
+    row.dataset.priceItemId = itemId;
+    delete row.dataset.manualPrice;
+    clearPartnerPrice(row);
+  }
   const unitSelect = row.querySelector('.cart-unit');
   const item = state.items.find(i => i.id === itemId);
 
@@ -469,6 +477,7 @@ function onCartItemChange(rowId) {
   });
   unitSelect.innerHTML = opts;
   recalcRow(rowId);
+  recallRowPrice(row);
 }
 
 function recalcRow(rowId) {
@@ -676,6 +685,7 @@ async function saveTransaction() {
     const { error: detErr } = await db.from('transaction_items').insert(detailRows);
     if (detErr) throw detErr;
 
+    invalidatePartnerPrices(partnerId);
     showToast(`Transaksi ${refNo} berhasil disimpan!`);
     await loadAllData();
     onTxTypeChange();
@@ -790,8 +800,11 @@ function closeTxDetailModal() {
 
 async function deleteTransaction(txId, refNo) {
   if (!confirm(`Hapus transaksi ${refNo}? Stok barang akan otomatis dikembalikan seperti semula.`)) return;
-  const { error } = await db.from('transactions').delete().eq('id', txId);
+  const partnerId = state.transactions.find(t => t.id === txId)?.partner_id;
+  const { error, count } = await db.from('transactions').delete({ count: 'exact' }).eq('id', txId);
   if (error) return showToast('Gagal menghapus: ' + error.message, 'error');
+  if (count === 0) return showToast('Transaksi tidak ditemukan atau tidak dapat dihapus.', 'error');
+  invalidatePartnerPrices(partnerId);
   showToast(`Transaksi ${refNo} dihapus & stok dikembalikan.`);
   await loadAllData();
 }
@@ -1422,7 +1435,7 @@ function onRecapModeChange() {
 async function loadRecapData() {
   const monthInput = document.getElementById('recap-month');
   if (!monthInput.value) {
-    monthInput.value = new Date().toISOString().substring(0, 7);
+    monthInput.value = getLocalDateString().substring(0, 7);
   }
 
   const mode = document.getElementById('recap-period-mode').value;
@@ -2038,7 +2051,7 @@ async function loadProfitAnalysis() {
   const monthInput = document.getElementById('profit-month');
   if (!monthInput) return;
   if (!monthInput.value) {
-    monthInput.value = new Date().toISOString().substring(0, 7);
+    monthInput.value = getLocalDateString().substring(0, 7);
   }
 
   const mode = document.getElementById('profit-period-mode').value;
@@ -2190,15 +2203,15 @@ function loadSODraftFromStorage() {
       const parsed = JSON.parse(raw);
       soDraft = {
         mode: parsed.mode === 'RECONCILE' ? 'RECONCILE' : 'BLIND',
-        date: parsed.date || new Date().toISOString().split('T')[0],
+        date: parsed.date || getLocalDateString(),
         notes: parsed.notes || '',
         counts: parsed.counts || {}
       };
     } else {
-      soDraft.date = new Date().toISOString().split('T')[0];
+      soDraft.date = getLocalDateString();
     }
   } catch (_) {
-    soDraft.date = new Date().toISOString().split('T')[0];
+    soDraft.date = getLocalDateString();
   }
 }
 
@@ -2207,7 +2220,7 @@ function persistSODraft() {
 }
 
 function saveSODraftMeta() {
-  soDraft.date = document.getElementById('so-date')?.value || new Date().toISOString().split('T')[0];
+  soDraft.date = document.getElementById('so-date')?.value || getLocalDateString();
   soDraft.notes = document.getElementById('so-notes')?.value || '';
   persistSODraft();
 }
@@ -2225,7 +2238,7 @@ function loadStockOpname() {
 
   const dateEl = document.getElementById('so-date');
   const notesEl = document.getElementById('so-notes');
-  if (dateEl) dateEl.value = soDraft.date || new Date().toISOString().split('T')[0];
+  if (dateEl) dateEl.value = soDraft.date || getLocalDateString();
   if (notesEl) notesEl.value = soDraft.notes || '';
 
   updateSOModeUI();
@@ -2450,7 +2463,7 @@ function clearSODraft() {
   localStorage.removeItem(SO_STORAGE_KEY);
   soDraft = {
     mode: 'BLIND',
-    date: new Date().toISOString().split('T')[0],
+    date: getLocalDateString(),
     notes: '',
     counts: {}
   };
@@ -2580,7 +2593,7 @@ async function finalizeStockOpname() {
   btn.textContent = 'Menyimpan SO...';
 
   try {
-    const txDate = document.getElementById('so-date').value || new Date().toISOString().split('T')[0];
+    const txDate = document.getElementById('so-date').value || getLocalDateString();
     const notes = (document.getElementById('so-notes').value || '').trim() || 'Penyesuaian Hasil Stock Opname';
     const refNo = generateRefNo('ADJUSTMENT').replace('ADJ-', 'SO-');
 
@@ -2616,7 +2629,7 @@ async function finalizeStockOpname() {
     if (detErr) throw detErr;
 
     localStorage.removeItem(SO_STORAGE_KEY);
-    soDraft = { mode: 'BLIND', date: new Date().toISOString().split('T')[0], notes: '', counts: {} };
+    soDraft = { mode: 'BLIND', date: getLocalDateString(), notes: '', counts: {} };
 
     showToast(`Stock Opname ${refNo} disahkan! (${adjustments.length} barang disesuaikan)`);
     await loadAllData();
@@ -2672,7 +2685,7 @@ function renderDashboardChart() {
     for (let i = 13; i >= 0; i--) {
       const d = new Date(now);
       d.setDate(now.getDate() - i);
-      const iso = d.toISOString().split('T')[0];
+      const iso = getLocalDateString(d);
       keys.push(iso);
       labels.push(`${String(d.getDate()).padStart(2, '0')}/${String(d.getMonth() + 1).padStart(2, '0')}`);
     }
@@ -3821,7 +3834,7 @@ function renderARPanel() {
     return;
   }
 
-  const today = new Date().toISOString().split('T')[0];
+  const today = getLocalDateString();
 
   tbody.innerHTML = rows.map(tx => {
     const isOverdue = tx._remaining > 0 && tx.due_date && tx.due_date < today;
@@ -3974,7 +3987,7 @@ function openARModal(txId) {
     form.classList.add('hidden');
   } else {
     form.classList.remove('hidden');
-    document.getElementById('ar-pay-date').value = new Date().toISOString().split('T')[0];
+    document.getElementById('ar-pay-date').value = getLocalDateString();
     document.getElementById('ar-pay-amount').value = Math.round(tx._remaining);
     document.getElementById('ar-pay-notes').value = '';
   }
@@ -4734,7 +4747,7 @@ async function exportRekapLembagaXLSX() {
 
   try {
     const mode = document.getElementById('recap-period-mode')?.value || 'MONTH';
-    const monthVal = document.getElementById('recap-month')?.value || new Date().toISOString().substring(0, 7);
+    const monthVal = document.getElementById('recap-month')?.value || getLocalDateString().substring(0, 7);
 
     let query = db
       .from('transactions')
@@ -4973,7 +4986,7 @@ async function exportRekapNotaBeliXLSX() {
 
   try {
     const mode = document.getElementById('recap-period-mode')?.value || 'MONTH';
-    const monthVal = document.getElementById('recap-month')?.value || new Date().toISOString().substring(0, 7);
+    const monthVal = document.getElementById('recap-month')?.value || getLocalDateString().substring(0, 7);
 
     let query = db
       .from('transactions')
@@ -5132,15 +5145,12 @@ function canEditTransaction() {
   if (typeof supplyHasFeature === 'function' && !supplyHasFeature('supply_edit_transaksi')) {
     return false;
   }
-  // 2. Kunci per Staf (RBAC)
-  const p = state.profile || state.userProfile || state.role || state.currentUser;
-  if (p) {
-    if (p.is_super_admin || p.role === 'super_admin' || p.role === 'admin' || p.can_delete_tx || p.can_delete) {
-      return true;
-    }
-    if ('can_delete_tx' in p || 'is_super_admin' in p) return false;
-  }
-  return true;
+  const p = state.profile;
+  if (!p || p.is_active === false) return false;
+  if (p.is_super_admin === true || p.can_edit_tx === true) return true;
+  const roles = ['owner', 'admin', 'super_admin'];
+  if (roles.includes(state.companyRole) || roles.includes(p.role)) return true;
+  return false;
 }
 
 function ensureEditTxBanner() {
@@ -5289,7 +5299,7 @@ function cancelEditTransaction() {
   const saveBtn = document.getElementById('btn-save-tx');
   if (saveBtn) saveBtn.textContent = 'Simpan Transaksi';
 
-  document.getElementById('tx-date').value = new Date().toISOString().split('T')[0];
+  document.getElementById('tx-date').value = getLocalDateString();
   onTxTypeChange();
   resetCart();
 }
@@ -5407,6 +5417,7 @@ async function updateExistingTransaction(txId) {
     const { error: insErr } = await db.from('transaction_items').insert(itemsPayload);
     if (insErr) throw insErr;
 
+    invalidatePartnerPrices(origTx.partner_id, partnerId);
     showToast(`Perubahan nota ${refNo} berhasil disimpan!`);
     cancelEditTransaction();
     await loadAllData();
@@ -5454,6 +5465,13 @@ if (typeof renderTransactionsTable === 'function') {
 if (typeof saveTransaction === 'function') {
   const _origSaveTransactionEdit = saveTransaction;
   saveTransaction = async function () {
+    const unresolved = Array.from(document.querySelectorAll('#cart-rows .cart-row')).some(row =>
+      row.dataset.ocrUnmatched === '1' ||
+      (row.querySelector('.ocr-note') && !row.querySelector('.cart-item').value)
+    );
+    if (unresolved) {
+      return showToast('Pilih barang atau hapus baris kuning hasil scan sebelum menyimpan.', 'error');
+    }
     if (window._editingTxId) {
       return updateExistingTransaction(window._editingTxId);
     }
@@ -5621,14 +5639,37 @@ if (typeof openItemModal === 'function') {
 // ==========================================
 // 24. AUTO-RECALL HARGA KHUSUS PER CUSTOMER (DARI NOTA KELUAR TERAKHIR)
 // ==========================================
-window._partnerLastPrices = {};
+window._partnerLastPrices = Object.create(null);
+window._partnerPricePromises = Object.create(null);
+let partnerPriceSequence = 0;
 
-async function loadPartnerLastPrices(partnerId, forceRefresh = false) {
-  if (!partnerId) return {};
-  if (!forceRefresh && window._partnerLastPrices[partnerId]) {
-    return window._partnerLastPrices[partnerId];
+function invalidatePartnerPrices(...ids) {
+  for (const id of ids) {
+    if (!id) continue;
+    delete window._partnerLastPrices[id];
+    delete window._partnerPricePromises[id];
+    if (document.getElementById('tx-partner').value === id) partnerPriceSequence++;
   }
+}
 
+function loadPartnerLastPrices(partnerId, forceRefresh = false) {
+  if (!partnerId) return Promise.resolve({});
+  const pending = window._partnerPricePromises;
+  if (pending[partnerId]) return pending[partnerId];
+  if (!forceRefresh && window._partnerLastPrices[partnerId]) {
+    return Promise.resolve(window._partnerLastPrices[partnerId]);
+  }
+  const request = fetchPartnerPrices(partnerId).then(map => {
+    if (pending[partnerId] === request && map) window._partnerLastPrices[partnerId] = map;
+    return map || {};
+  }).finally(() => {
+    if (pending[partnerId] === request) delete pending[partnerId];
+  });
+  pending[partnerId] = request;
+  return request;
+}
+
+async function fetchPartnerPrices(partnerId) {
   try {
     const { data, error } = await db
       .from('transaction_items')
@@ -5665,11 +5706,10 @@ async function loadPartnerLastPrices(partnerId, forceRefresh = false) {
       }
     }
 
-    window._partnerLastPrices[partnerId] = priceMap;
     return priceMap;
   } catch (err) {
     console.warn('[AutoPrice] Gagal memuat harga terakhir partner:', err.message);
-    return {};
+    return null;
   }
 }
 
@@ -5690,109 +5730,81 @@ function setRowPriceHint(row, text) {
   hint.textContent = text;
 }
 
+function clearPartnerPrice(row) {
+  delete row.dataset.partnerUnitPrice;
+  setRowPriceHint(row, '');
+}
+
+document.getElementById('cart-rows').addEventListener('input', event => {
+  if (!event.target.classList.contains('cart-subtotal')) return;
+  const row = event.target.closest('.cart-row');
+  row.dataset.manualPrice = '1';
+  clearPartnerPrice(row);
+});
+
+function canRecallPrice(partnerId, sequence) {
+  return partnerId && sequence === partnerPriceSequence && !window._editingTxId &&
+    document.getElementById('tx-type').value === 'OUT' &&
+    document.getElementById('tx-partner').value === partnerId;
+}
+
 function applyPartnerPriceToRow(row, info) {
-  if (!row || !info || !(info.unitPrice > 0)) return;
-  const qty = Number(row.querySelector('.cart-qty')?.value) || 1;
-  const factor = Number((row.querySelector('.cart-unit')?.value || '1|PCS').split('|')[0]) || 1;
-  const subtotalInput = row.querySelector('.cart-subtotal');
-  if (!subtotalInput) return;
-
+  if (!info || row.dataset.manualPrice === '1') return;
   row.dataset.partnerUnitPrice = String(info.unitPrice);
-  subtotalInput.value = Math.round(info.unitPrice * qty * factor);
   setRowPriceHint(row, `★ Harga terakhir instansi (${formatRupiah(Math.round(info.unitPrice))}/satuan • ${info.date})`);
-  if (typeof recalcGrandTotal === 'function') recalcGrandTotal();
+  autoFillRowPrice(row.id);
 }
 
-// Tarik cache harga otomatis saat user memilih Partner di form Stok Keluar
-document.getElementById('tx-partner')?.addEventListener('change', async function () {
-  const type = document.getElementById('tx-type')?.value;
-  if (type === 'OUT' && this.value) {
-    await loadPartnerLastPrices(this.value);
+async function refreshPartnerPrices() {
+  const sequence = ++partnerPriceSequence;
+  const partnerId = document.getElementById('tx-partner').value;
+  const rows = document.querySelectorAll('#cart-rows .cart-row');
+  for (const row of rows) {
+    clearPartnerPrice(row);
+    if (!window._editingTxId) autoFillRowPrice(row.id);
   }
-});
-
-// Hitung ulang subtotal pakai harga khusus saat Qty atau Satuan diubah
-document.getElementById('cart-rows')?.addEventListener('input', function (e) {
-  if (!e.target.classList.contains('cart-qty')) return;
-  const row = e.target.closest('.cart-row');
-  const pUnit = Number(row?.dataset.partnerUnitPrice || 0);
-  if (pUnit > 0 && document.getElementById('tx-type')?.value === 'OUT' && !window._editingTxId) {
-    const qty = Number(e.target.value) || 0;
-    const factor = Number((row.querySelector('.cart-unit')?.value || '1|PCS').split('|')[0]) || 1;
-    const sub = row.querySelector('.cart-subtotal');
-    if (sub) sub.value = Math.round(pUnit * qty * factor);
-    if (typeof recalcGrandTotal === 'function') recalcGrandTotal();
+  if (!canRecallPrice(partnerId, sequence)) return;
+  const map = await loadPartnerLastPrices(partnerId);
+  if (!canRecallPrice(partnerId, sequence)) return;
+  for (const row of rows) {
+    if (row.isConnected) applyPartnerPriceToRow(row, map[row.querySelector('.cart-item').value]);
   }
-});
-
-document.getElementById('cart-rows')?.addEventListener('change', function (e) {
-  if (!e.target.classList.contains('cart-unit')) return;
-  const row = e.target.closest('.cart-row');
-  const pUnit = Number(row?.dataset.partnerUnitPrice || 0);
-  if (pUnit > 0 && document.getElementById('tx-type')?.value === 'OUT' && !window._editingTxId) {
-    const qty = Number(row.querySelector('.cart-qty')?.value) || 1;
-    const factor = Number((e.target.value || '1|PCS').split('|')[0]) || 1;
-    const sub = row.querySelector('.cart-subtotal');
-    if (sub) sub.value = Math.round(pUnit * qty * factor);
-    if (typeof recalcGrandTotal === 'function') recalcGrandTotal();
-  }
-});
-
-// Hook saat barang dipilih di keranjang (aman untuk Mode Edit)
-if (typeof onCartItemChange === 'function') {
-  const _origOnCartItemChangeAutoPrice = onCartItemChange;
-  onCartItemChange = function (rowId) {
-    const res = _origOnCartItemChangeAutoPrice(rowId);
-    const row = document.getElementById(rowId);
-    if (!row) return res;
-
-    delete row.dataset.partnerUnitPrice;
-    setRowPriceHint(row, '');
-
-    if (window._editingTxId) return res;
-    const type = document.getElementById('tx-type')?.value;
-    const partnerId = document.getElementById('tx-partner')?.value;
-    const itemId = row.querySelector('select.cart-item')?.value;
-
-    if (type !== 'OUT' || !partnerId || !itemId) return res;
-
-    const cached = window._partnerLastPrices[partnerId];
-    if (cached) {
-      if (cached[itemId]) applyPartnerPriceToRow(row, cached[itemId]);
-    } else {
-      loadPartnerLastPrices(partnerId).then(map => {
-        // Pastikan barang di baris belum diganti user saat loading selesai
-        if (row.querySelector('select.cart-item')?.value === itemId && map[itemId]) {
-          applyPartnerPriceToRow(row, map[itemId]);
-        }
-      });
-    }
-    return res;
-  };
 }
 
-// Reset cache partner terkait setelah simpan transaksi agar harga terbaru langsung diingat
-if (typeof saveTransaction === 'function') {
-  const _origSaveTxAutoPrice = saveTransaction;
-  saveTransaction = async function () {
-    const partnerId = document.getElementById('tx-partner')?.value;
-    const res = await _origSaveTxAutoPrice();
-    if (partnerId && window._partnerLastPrices[partnerId]) {
-      delete window._partnerLastPrices[partnerId];
-    }
-    return res;
-  };
+async function recallRowPrice(row) {
+  const sequence = partnerPriceSequence;
+  const partnerId = document.getElementById('tx-partner').value;
+  if (!canRecallPrice(partnerId, sequence)) return;
+  const itemId = row.querySelector('.cart-item').value;
+  const map = window._partnerLastPrices[partnerId] || await loadPartnerLastPrices(partnerId);
+  if (canRecallPrice(partnerId, sequence) && row.isConnected &&
+      row.querySelector('.cart-item').value === itemId) {
+    applyPartnerPriceToRow(row, map[itemId]);
+  }
 }
+
 // ==========================================
 // 25. SALIN NOTA MASUK KE DRAFT STOK KELUAR (BISA GABUNG MULTI-TOKO & EDIT)
 // ==========================================
-async function appendInTxToOutCart(txId) {
+async function appendInTxToOutCart(txId, button) {
+  if (button?.disabled) return;
+  if (button) button.disabled = true;
+  try {
+    await copyInTransaction(txId);
+  } catch (err) {
+    showToast('Gagal menyalin nota: ' + err.message, 'error');
+  } finally {
+    if (button) button.disabled = false;
+  }
+}
+
+async function copyInTransaction(txId) {
   if (window._editingTxId) {
     return showToast('Batalkan atau simpan Mode Edit dulu sebelum menyalin nota.', 'error');
   }
 
   const tx = (state.transactions || []).find(t => t.id === txId);
-  if (!tx) return showToast('Data nota tidak ditemukan.', 'error');
+  if (tx?.type !== 'IN') return showToast('Nota masuk tidak ditemukan.', 'error');
 
   showToast(`Menyalin barang dari ${tx.reference_no}...`);
 
@@ -5803,6 +5815,7 @@ async function appendInTxToOutCart(txId) {
     .eq('transaction_id', txId)
     .order('created_at', { ascending: true });
 
+  if (window._editingTxId) return showToast('Penyalinan dibatalkan karena Mode Edit aktif.', 'error');
   if (error) return showToast('Gagal mengambil rincian nota: ' + error.message, 'error');
   if (!details || details.length === 0) return showToast('Nota ini tidak memiliki rincian barang.', 'error');
 
@@ -5811,22 +5824,21 @@ async function appendInTxToOutCart(txId) {
 
   // Jika form belum di mode KELUAR, pindah ke KELUAR dan bersihkan keranjang lama
   if (typeEl && typeEl.value !== 'OUT') {
+    resetCart();
+    container.replaceChildren();
+    document.getElementById('tx-date').value = getLocalDateString();
+    const status = document.getElementById('tx-ar-status');
+    const due = document.getElementById('tx-ar-due-date');
+    if (status) status.value = 'UNPAID';
+    if (due) due.value = '';
     typeEl.value = 'OUT';
-    if (typeof onTxTypeChange === 'function') onTxTypeChange();
-    if (container) container.innerHTML = '';
+    typeEl.dispatchEvent(new Event('change', { bubbles: true }));
   } else if (container) {
     // Jika sudah di mode KELUAR (gabung beberapa toko), hapus baris kosong saja
     container.querySelectorAll('.cart-row').forEach(r => {
       const sel = r.querySelector('select.cart-item');
       if (!sel || !sel.value) r.remove();
     });
-  }
-
-  // Muat harga terakhir instansi jika Partner sudah dipilih lebih dulu
-  const partnerId = document.getElementById('tx-partner')?.value;
-  let partnerPriceMap = {};
-  if (partnerId && typeof loadPartnerLastPrices === 'function') {
-    partnerPriceMap = await loadPartnerLastPrices(partnerId);
   }
 
   details.forEach(d => {
@@ -5856,14 +5868,9 @@ async function appendInTxToOutCart(txId) {
       unitSel.value = targetVal;
     }
 
-    // Hitung ulang subtotal sesuai Qty & Satuan (prioritas: harga terakhir instansi -> harga standar)
-    const pInfo = partnerPriceMap[d.item_id];
-    if (pInfo && typeof applyPartnerPriceToRow === 'function') {
-      applyPartnerPriceToRow(row, pInfo);
-    } else if (qtyInput) {
-      qtyInput.dispatchEvent(new Event('input', { bubbles: true }));
-    }
+    recalcRow(row.id);
   });
+  recalcGrandTotal();
 
   // Sinkronkan teks kotak pencarian barang di tiap baris
   setTimeout(() => {
@@ -5885,25 +5892,6 @@ async function appendInTxToOutCart(txId) {
   showToast(`+${details.length} barang dari ${tx.reference_no} masuk ke keranjang Keluar. Hapus/edit qty yang tidak dikirim.`);
   document.getElementById('tab-transactions')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
 }
-
-// Jika user salin nota dulu baru pilih Instansi, otomatis terapkan harga instansi ke semua baris di keranjang
-document.getElementById('tx-partner')?.addEventListener('change', async function () {
-  if (window._editingTxId) return;
-  if (document.getElementById('tx-type')?.value !== 'OUT' || !this.value) return;
-  if (typeof loadPartnerLastPrices !== 'function' || typeof applyPartnerPriceToRow !== 'function') return;
-
-  const map = await loadPartnerLastPrices(this.value);
-  document.querySelectorAll('#cart-rows .cart-row').forEach(row => {
-    const itemId = row.querySelector('select.cart-item')?.value;
-    if (!itemId) return;
-    if (map[itemId]) {
-      applyPartnerPriceToRow(row, map[itemId]);
-    } else {
-      delete row.dataset.partnerUnitPrice;
-      if (typeof setRowPriceHint === 'function') setRowPriceHint(row, '');
-    }
-  });
-});
 
 // Sisipkan tombol "+ Keluar" khusus pada baris transaksi MASUK di tabel Riwayat Transaksi
 if (typeof renderTransactionsTable === 'function') {
@@ -5928,7 +5916,7 @@ if (typeof renderTransactionsTable === 'function') {
       copyBtn.className = 'btn-copy-out font-mono text-[11px] font-semibold underline text-teal-700 mr-2';
       copyBtn.textContent = '+ Keluar';
       copyBtn.title = 'Salin barang dari nota masuk ini ke draft Stok Keluar';
-      copyBtn.onclick = () => appendInTxToOutCart(match[1]);
+      copyBtn.onclick = () => appendInTxToOutCart(match[1], copyBtn);
 
       const anchor = tr.querySelector('.btn-edit-tx') || detailBtn;
       anchor.parentNode.insertBefore(copyBtn, anchor);

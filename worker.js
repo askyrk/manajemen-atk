@@ -1,8 +1,7 @@
 const models = [
   'gemini-2.5-flash',
   'gemini-2.5-flash-lite',
-  'gemini-flash-latest',
-  'gemini-flash-lite-latest'
+  'gemini-flash-latest'
 ];
 const text = { type: 'STRING' };
 const optionalText = { ...text, nullable: true };
@@ -39,9 +38,53 @@ function error(status, message) {
   return Response.json({ error: message }, { status });
 }
 
+// Nilai publik yang sama dengan config.js untuk deployment tanpa override.
+const SUPABASE_URL = 'https://mqtirqxmballmerllifu.supabase.co';
+const SUPABASE_KEY = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6Im1xdGlycXhtYmFsbG1lcmxsaWZ1Iiwicm9sZSI6ImFub24iLCJpYXQiOjE3OTUwNTYzMTUsImV4cCI6MjExMDYzMjMxNX0.T4kVEg2SNpLWB19CEv9FYFgbVkvZl806834AUXn9YZw';
+
+
+function allowedOrigin(request) {
+  const origin = request.headers.get('Origin');
+  if (origin === null || origin === new URL(request.url).origin) return true;
+  try {
+    const url = new URL(origin);
+    return url.origin === origin && url.protocol === 'https:' && url.hostname.endsWith('.veropsa.com');
+  } catch {
+    return false;
+  }
+}
+
+async function checkSession(request, env) {
+  const authorization = request.headers.get('Authorization') || '';
+  const login = () => error(401, 'Sesi tidak valid atau sudah berakhir. Silakan login ulang.');
+  if (!/^Bearer [^\s,]+$/i.test(authorization)) return login();
+
+  const base = (env.SUPABASE_URL?.trim() || SUPABASE_URL).replace(/\/+$/, '');
+  const apikey = env.SUPABASE_ANON_KEY?.trim() || SUPABASE_KEY;
+  try {
+    const response = await fetch(base + '/auth/v1/user', {
+      headers: { apikey, Authorization: authorization },
+      redirect: 'error',
+      signal: AbortSignal.timeout(8000)
+    });
+    if (response.ok) {
+      const user = await response.json();
+      return user?.id ? null : login();
+    }
+    if ([400, 401, 403].includes(response.status)) return login();
+    console.error('OCR auth', response.status);
+  } catch (err) {
+    console.error('OCR auth', err.name);
+  }
+  return error(503, 'Verifikasi sesi sedang bermasalah. Coba lagi. (OCR-AUTH)');
+}
+
 async function scanNota(request, env) {
   const key = env.GEMINI_API_KEY?.trim();
-  if (!key) return error(500, 'GEMINI_API_KEY belum diatur di Cloudflare Workers.');
+  if (!key) {
+    console.error('OCR: GEMINI_API_KEY belum diatur');
+    return error(503, 'Layanan scan belum tersedia. (OCR-CONFIG)');
+  }
 
   if (!request.headers.get('content-type')?.startsWith('application/json')) {
     return error(415, 'Kirim foto sebagai JSON.');
@@ -61,8 +104,6 @@ async function scanNota(request, env) {
     generationConfig: { responseMimeType: 'application/json', responseSchema, temperature: 0 }
   });
 
-  const attempts = [];
-
   for (const model of models) {
     const url = 'https://generativelanguage.googleapis.com/v1beta/models/' + model + ':generateContent';
     let response;
@@ -70,25 +111,19 @@ async function scanNota(request, env) {
       response = await fetch(url, {
         method: 'POST',
         body,
-        signal: AbortSignal.timeout(30000),
+        signal: AbortSignal.timeout(15000),
         headers: { 'Content-Type': 'application/json', 'x-goog-api-key': key }
       });
-    } catch {
-      attempts.push(`${model} [TIMEOUT]`);
-      continue;
-    }
-
-    if (response.status === 429 || response.status === 503 || response.status === 404) {
-      const errData = await response.json().catch(() => null);
-      const shortMsg = errData?.error?.message?.slice(0, 120) || `HTTP ${response.status}`;
-      attempts.push(`${model} [${response.status}]: ${shortMsg}`);
+    } catch (err) {
+      console.error('OCR fetch', model, err.name);
       continue;
     }
 
     if (!response.ok) {
-      const errData = await response.json().catch(() => null);
-      const googleMsg = errData?.error?.message || `HTTP ${response.status}`;
-      return error(502, `Gemini (${model}) menolak request [${response.status}]: ${googleMsg}`);
+      const detail = await response.json().catch(() => null);
+      console.error('OCR upstream', model, response.status, detail?.error?.status);
+      if ([429, 503, 404].includes(response.status)) continue;
+      return error(502, 'Foto belum bisa diproses. Periksa foto dan coba lagi. (OCR-API)');
     }
 
     try {
@@ -110,13 +145,13 @@ async function scanNota(request, env) {
           }));
         return Response.json(nota, { headers: { 'Cache-Control': 'no-store' } });
       }
-    } catch {
-      attempts.push(`${model} [BAD_JSON]`);
-      continue;
+      console.error('OCR missing items', model);
+    } catch (err) {
+      console.error('OCR response', model, err.name);
     }
   }
 
-  return error(502, `Semua model gagal: ${attempts.join(' | ')}`);
+  return error(502, 'Pemindaian belum berhasil. Coba lagi nanti. (OCR-RETRY)');
 }
 
 export default {
@@ -124,12 +159,14 @@ export default {
     if (new URL(request.url).pathname !== '/api/scan-nota') {
       return env.ASSETS.fetch(request);
     }
+    if (!allowedOrigin(request)) return error(403, 'Origin tidak diizinkan.');
     if (request.method !== 'POST') {
       return Response.json(
         { error: 'Metode tidak diizinkan. Gunakan POST.' },
         { status: 405, headers: { Allow: 'POST' } }
       );
     }
-    return scanNota(request, env);
+    const denied = await checkSession(request, env);
+    return denied || scanNota(request, env);
   }
 };

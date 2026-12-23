@@ -6,6 +6,13 @@
   const label = button.textContent;
   let picking = false;
   let pending;
+  let lastFingerprint;
+
+  document.addEventListener('tx-draft-reset', () => {
+    lastFingerprint = null;
+    picking = false;
+    pending?.abort();
+  });
 
   function updateMode() {
     button.hidden = type.value !== 'IN' || Boolean(window._editingTxId);
@@ -54,41 +61,58 @@
   function selectUnit(row, unit) {
     const units = row.querySelector('.cart-unit');
     const option = Array.from(units.options).find(o => normalize(o.value.split('|')[1]) === normalize(unit));
-    if (option) units.value = option.value;
+    row.querySelector('.ocr-unit-warning')?.remove();
+    if (option) {
+      units.value = option.value;
+    } else {
+      const warning = document.createElement('p');
+      warning.className = 'ocr-unit-warning mt-1 text-xs font-semibold text-amber-800';
+      warning.textContent = `Nota: "${unit || 'tidak terbaca'}" — cek satuan & konversi`;
+      units.after(warning);
+    }
     recalcRow(row.id);
   }
 
-  function appendItem(line) {
+  function appendItem(line, fingerprint) {
     const item = match(line.raw_name, state.items);
     addCartRow();
     const row = cart.lastElementChild;
+    row.dataset.ocrFile = fingerprint;
     const select = row.querySelector('.cart-item');
+    row.querySelector('.cart-unit').addEventListener('change', () => {
+      row.querySelector('.ocr-unit-warning')?.remove();
+    });
     row.querySelector('.cart-qty').value = line.qty;
     if (item) {
       select.value = item.id;
       onCartItemChange(row.id);
       selectUnit(row, line.unit);
     } else {
+      row.dataset.ocrUnmatched = '1';
       row.classList.remove('bg-neutral-50', 'border-swiss-line');
       row.classList.add('bg-amber-50', 'border-amber-300');
       const note = document.createElement('p');
-      note.className = 'mt-1 text-xs text-amber-900';
+      note.className = 'ocr-note mt-1 text-xs text-amber-900';
       note.textContent = 'Nota: "' + line.raw_name + '" — pilih manual atau tambah di Master Barang';
       row.firstElementChild.appendChild(note);
-      select.addEventListener('change', function resolve() {
-        if (!select.value) return;
-        selectUnit(row, line.unit);
-        note.remove();
-        row.classList.remove('bg-amber-50', 'border-amber-300');
-        row.classList.add('bg-neutral-50', 'border-swiss-line');
-        select.removeEventListener('change', resolve);
-      });
     }
+    select.addEventListener('change', () => {
+      if (!select.value) {
+        row.dataset.ocrUnmatched = '1';
+        row.classList.add('bg-amber-50', 'border-amber-300');
+        return;
+      }
+      delete row.dataset.ocrUnmatched;
+      selectUnit(row, line.unit);
+      row.querySelector('.ocr-note')?.remove();
+      row.classList.remove('bg-amber-50', 'border-amber-300');
+      row.classList.add('bg-neutral-50', 'border-swiss-line');
+    });
     row.querySelector('.cart-subtotal').value = line.subtotal || Math.round(line.qty * line.unit_price);
     return Boolean(item);
   }
 
-  function applyReceipt(nota) {
+  function applyReceipt(nota, fingerprint, replace) {
     if (!nota.items?.length) return showToast('Tidak ada barang terbaca. Coba foto yang lebih jelas.', 'error');
     const date = nota.transaction_date;
     if (/^\d{4}-\d{2}-\d{2}$/.test(date) && Number.isFinite(Date.parse(date)) &&
@@ -102,18 +126,23 @@
       partner.value = supplier.id;
       partner.dispatchEvent(new Event('change'));
     }
-    if (nota.shipping_cost > 0) {
+    if (nota.shipping_cost > 0 || replace) {
       injectShippingControls();
-      document.getElementById('tx-shipping-cost').value = nota.shipping_cost;
+      document.getElementById('tx-shipping-cost').value = nota.shipping_cost || 0;
     }
 
     for (const row of cart.querySelectorAll('.cart-row')) {
+      if (replace && row.dataset.ocrFile === fingerprint) {
+        row.remove();
+        continue;
+      }
       if (!row.querySelector('.cart-item').value && !row.querySelector('.ss-input')?.value &&
           !row.classList.contains('bg-amber-50') && row.querySelector('.cart-qty').value === '1' &&
           !Number(row.querySelector('.cart-subtotal').value)) row.remove();
     }
     let matched = 0;
-    for (const line of nota.items) if (appendItem(line)) matched++;
+    for (const line of nota.items) if (appendItem(line, fingerprint)) matched++;
+    lastFingerprint = fingerprint;
     syncAllCartSearchInputs();
     recalcGrandTotal();
     const count = nota.items.length;
@@ -123,22 +152,29 @@
   async function scan() {
     const file = receipt.files[0];
     if (!file || button.disabled || button.hidden) return;
+    const fingerprint = [file.name, file.size, file.lastModified].join('|');
+    const replace = fingerprint === lastFingerprint;
+    if (replace && !confirm('Foto ini sudah dipindai. Timpa baris hasil scan foto ini di keranjang?')) return;
     pending = new AbortController();
     const { signal } = pending;
     button.disabled = true;
     button.textContent = 'Memindai nota…';
     try {
+      const { data, error } = await db.auth.getSession();
+      if (signal.aborted) return;
+      const token = data?.session?.access_token;
+      if (error || !token) return showToast('Sesi berakhir. Silakan login ulang untuk memindai nota.', 'error');
       const imageBase64 = await compressImageToBase64(file, 1280, 0.78);
       if (!imageBase64) throw new Error('Foto tidak dapat diproses.');
       const response = await fetch('/api/scan-nota', {
         method: 'POST', signal,
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
         body: JSON.stringify({ imageBase64, mimeType: 'image/jpeg' })
       });
       const nota = await response.json();
       if (signal.aborted || receipt.files[0] !== file || window._editingTxId || type.value !== 'IN') return;
       if (!response.ok) return showToast(nota.error || 'Scan nota gagal.', 'error');
-      applyReceipt(nota);
+      applyReceipt(nota, fingerprint, replace);
     } catch {
       if (!signal.aborted) showToast('Gagal memindai nota. Periksa foto dan koneksi lalu coba lagi.', 'error');
     } finally {
