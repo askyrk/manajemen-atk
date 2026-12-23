@@ -64,7 +64,7 @@ async function checkSession(request, env) {
   try {
     const response = await fetch(base + '/auth/v1/user', {
       headers: { apikey, Authorization: authorization },
-      redirect: 'error',
+      redirect: 'manual',
       signal: AbortSignal.timeout(8000)
     });
     if (response.ok) {
