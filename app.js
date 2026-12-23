@@ -5615,5 +5615,171 @@ if (typeof openItemModal === 'function') {
     return res;
   };
 }
+// ==========================================
+// 24. AUTO-RECALL HARGA KHUSUS PER CUSTOMER (DARI NOTA KELUAR TERAKHIR)
+// ==========================================
+window._partnerLastPrices = {};
+
+async function loadPartnerLastPrices(partnerId, forceRefresh = false) {
+  if (!partnerId) return {};
+  if (!forceRefresh && window._partnerLastPrices[partnerId]) {
+    return window._partnerLastPrices[partnerId];
+  }
+
+  try {
+    const { data, error } = await db
+      .from('transaction_items')
+      .select('item_id, unit_price, base_qty, subtotal, created_at, transactions!inner(partner_id, type, transaction_date, reference_no)')
+      .eq('transactions.partner_id', partnerId)
+      .eq('transactions.type', 'OUT')
+      .order('created_at', { ascending: false })
+      .limit(300);
+
+    if (error) throw error;
+
+    // Urutkan berdasarkan tanggal nota terbaru, lalu created_at terbaru
+    const sorted = (data || []).sort((a, b) => {
+      const dA = a.transactions?.transaction_date || '';
+      const dB = b.transactions?.transaction_date || '';
+      if (dA !== dB) return dB.localeCompare(dA);
+      return (b.created_at || '').localeCompare(a.created_at || '');
+    });
+
+    const priceMap = {};
+    for (const r of sorted) {
+      if (!r.item_id || priceMap[r.item_id]) continue;
+      const baseQty = Math.abs(Number(r.base_qty) || 0);
+      const unitPrice = Number(r.unit_price) > 0
+        ? Number(r.unit_price)
+        : (baseQty > 0 ? (Number(r.subtotal) || 0) / baseQty : 0);
+
+      if (unitPrice > 0) {
+        priceMap[r.item_id] = {
+          unitPrice,
+          date: (r.transactions?.transaction_date || '').substring(0, 10),
+          refNo: r.transactions?.reference_no || ''
+        };
+      }
+    }
+
+    window._partnerLastPrices[partnerId] = priceMap;
+    return priceMap;
+  } catch (err) {
+    console.warn('[AutoPrice] Gagal memuat harga terakhir partner:', err.message);
+    return {};
+  }
+}
+
+function setRowPriceHint(row, text) {
+  const subtotalInput = row.querySelector('.cart-subtotal');
+  if (!subtotalInput || !subtotalInput.parentNode) return;
+
+  let hint = row.querySelector('.partner-price-hint');
+  if (!text) {
+    if (hint) hint.remove();
+    return;
+  }
+  if (!hint) {
+    hint = document.createElement('div');
+    hint.className = 'partner-price-hint font-mono text-[10px] text-amber-700 mt-0.5';
+    subtotalInput.parentNode.appendChild(hint);
+  }
+  hint.textContent = text;
+}
+
+function applyPartnerPriceToRow(row, info) {
+  if (!row || !info || !(info.unitPrice > 0)) return;
+  const qty = Number(row.querySelector('.cart-qty')?.value) || 1;
+  const factor = Number((row.querySelector('.cart-unit')?.value || '1|PCS').split('|')[0]) || 1;
+  const subtotalInput = row.querySelector('.cart-subtotal');
+  if (!subtotalInput) return;
+
+  row.dataset.partnerUnitPrice = String(info.unitPrice);
+  subtotalInput.value = Math.round(info.unitPrice * qty * factor);
+  setRowPriceHint(row, `★ Harga terakhir instansi (${formatRupiah(Math.round(info.unitPrice))}/satuan • ${info.date})`);
+  if (typeof recalcGrandTotal === 'function') recalcGrandTotal();
+}
+
+// Tarik cache harga otomatis saat user memilih Partner di form Stok Keluar
+document.getElementById('tx-partner')?.addEventListener('change', async function () {
+  const type = document.getElementById('tx-type')?.value;
+  if (type === 'OUT' && this.value) {
+    await loadPartnerLastPrices(this.value);
+  }
+});
+
+// Hitung ulang subtotal pakai harga khusus saat Qty atau Satuan diubah
+document.getElementById('cart-rows')?.addEventListener('input', function (e) {
+  if (!e.target.classList.contains('cart-qty')) return;
+  const row = e.target.closest('.cart-row');
+  const pUnit = Number(row?.dataset.partnerUnitPrice || 0);
+  if (pUnit > 0 && document.getElementById('tx-type')?.value === 'OUT' && !window._editingTxId) {
+    const qty = Number(e.target.value) || 0;
+    const factor = Number((row.querySelector('.cart-unit')?.value || '1|PCS').split('|')[0]) || 1;
+    const sub = row.querySelector('.cart-subtotal');
+    if (sub) sub.value = Math.round(pUnit * qty * factor);
+    if (typeof recalcGrandTotal === 'function') recalcGrandTotal();
+  }
+});
+
+document.getElementById('cart-rows')?.addEventListener('change', function (e) {
+  if (!e.target.classList.contains('cart-unit')) return;
+  const row = e.target.closest('.cart-row');
+  const pUnit = Number(row?.dataset.partnerUnitPrice || 0);
+  if (pUnit > 0 && document.getElementById('tx-type')?.value === 'OUT' && !window._editingTxId) {
+    const qty = Number(row.querySelector('.cart-qty')?.value) || 1;
+    const factor = Number((e.target.value || '1|PCS').split('|')[0]) || 1;
+    const sub = row.querySelector('.cart-subtotal');
+    if (sub) sub.value = Math.round(pUnit * qty * factor);
+    if (typeof recalcGrandTotal === 'function') recalcGrandTotal();
+  }
+});
+
+// Hook saat barang dipilih di keranjang (aman untuk Mode Edit)
+if (typeof onCartItemChange === 'function') {
+  const _origOnCartItemChangeAutoPrice = onCartItemChange;
+  onCartItemChange = function (rowId) {
+    const res = _origOnCartItemChangeAutoPrice(rowId);
+    const row = document.getElementById(rowId);
+    if (!row) return res;
+
+    delete row.dataset.partnerUnitPrice;
+    setRowPriceHint(row, '');
+
+    if (window._editingTxId) return res;
+    const type = document.getElementById('tx-type')?.value;
+    const partnerId = document.getElementById('tx-partner')?.value;
+    const itemId = row.querySelector('select.cart-item')?.value;
+
+    if (type !== 'OUT' || !partnerId || !itemId) return res;
+
+    const cached = window._partnerLastPrices[partnerId];
+    if (cached) {
+      if (cached[itemId]) applyPartnerPriceToRow(row, cached[itemId]);
+    } else {
+      loadPartnerLastPrices(partnerId).then(map => {
+        // Pastikan barang di baris belum diganti user saat loading selesai
+        if (row.querySelector('select.cart-item')?.value === itemId && map[itemId]) {
+          applyPartnerPriceToRow(row, map[itemId]);
+        }
+      });
+    }
+    return res;
+  };
+}
+
+// Reset cache partner terkait setelah simpan transaksi agar harga terbaru langsung diingat
+if (typeof saveTransaction === 'function') {
+  const _origSaveTxAutoPrice = saveTransaction;
+  saveTransaction = async function () {
+    const partnerId = document.getElementById('tx-partner')?.value;
+    const res = await _origSaveTxAutoPrice();
+    if (partnerId && window._partnerLastPrices[partnerId]) {
+      delete window._partnerLastPrices[partnerId];
+    }
+    return res;
+  };
+}
+
 // Mulai aplikasi
 checkSession();
