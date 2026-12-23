@@ -1,0 +1,8 @@
+name = "manajemen-atk"
+main = "worker.js"
+compatibility_date = "2025-06-01"
+
+[assets]
+directory = "."
+binding = "ASSETS"
+run_worker_first = ["/api/scan-nota"]

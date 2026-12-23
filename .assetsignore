@@ -1,0 +1,11 @@
+.git/
+.github/
+.wrangler/
+.dev.vars*
+.env*
+node_modules/
+functions/
+tests/
+worker.js
+wrangler.toml
+README.md
