@@ -68,7 +68,24 @@
   <script>
     let allItems = [];
     let activeCategory = 'ALL';
-    let resolvedCompany = null;
+    let catalogRequest = 0;
+    let searchTimer;
+    const catalogTTL = 60_000;
+
+    function readCatalogCache(key) {
+      try {
+        const entry = JSON.parse(sessionStorage.getItem(key));
+        if (entry?.expires > Date.now() && Array.isArray(entry.items)) return entry.items;
+        sessionStorage.removeItem(key);
+      } catch { /* Penyimpanan browser dapat diblokir. */ }
+      return null;
+    }
+
+    function saveCatalogCache(key, items) {
+      try {
+        sessionStorage.setItem(key, JSON.stringify({ expires: Date.now() + catalogTTL, items }));
+      } catch { /* Katalog masih bisa dipakai tanpa cache. */ }
+    }
 
     const fmtRp = (n) => Number(n) > 0 ? 'Rp ' + Math.round(Number(n)).toLocaleString('id-ID') : 'Hubungi Admin';
     const esc = (s) => String(s || '').replace(/[&<>"']/g, m => ({ '&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;' }[m]));
@@ -158,7 +175,16 @@
     }
 
     async function loadCatalog() {
+      const request = ++catalogRequest;
+      clearTimeout(searchTimer);
+      allItems = [];
+      activeCategory = 'ALL';
+      document.getElementById('filter-card').classList.add('hidden');
+      document.getElementById('btn-wa-admin').hidden = true;
+      document.getElementById('btn-wa-admin').removeAttribute('href');
+      document.getElementById('brand-logo').classList.add('hidden');
       const box = document.getElementById('catalog-container');
+      box.textContent = 'Mengambil daftar harga terbaru...';
       try {
         const client = await getSupabaseClient();
         const params = new URLSearchParams(window.location.search);
@@ -171,6 +197,7 @@
           p_domain: hostDomain
         });
 
+        if (request !== catalogRequest) return;
         if (compErr) throw compErr;
         const company = Array.isArray(compRes) ? compRes[0] : compRes;
 
@@ -181,9 +208,6 @@
           );
         }
 
-        resolvedCompany = company;
-        applyTenantBranding(company);
-
         const feats = company.features || {};
         const catalogEnabled = Boolean(feats.supply_katalog_publik ?? feats.supply_public_catalog);
         if (company.status !== 'ACTIVE' || !feats.supply_enabled || !catalogEnabled) {
@@ -193,19 +217,30 @@
           );
         }
 
-        // 2) Ambil daftar barang milik tenant ini saja
-        const { data, error } = await client.rpc('get_public_catalog', {
-          p_slug: company.slug || slugParam,
-          p_domain: hostDomain
-        });
-        if (error) throw error;
-
-        allItems = data || [];
+        // Verifikasi akses publik pada setiap pemuatan, termasuk saat ada cache.
+        applyTenantBranding(company);
+        const key = 'supply-catalog:v1:' + JSON.stringify([company.id, company.slug || slugParam, hostDomain]);
+        let items = readCatalogCache(key);
+        if (!items) {
+          const { data, error } = await client.rpc('get_public_catalog', {
+            p_slug: company.slug || slugParam,
+            p_domain: hostDomain
+          });
+          if (request !== catalogRequest) return;
+          if (error) throw error;
+          if (!Array.isArray(data)) throw new Error('Invalid catalog response');
+          items = data;
+          saveCatalogCache(key, items);
+        }
+        allItems = items;
         renderCategoryChips();
         renderList();
+        document.getElementById('filter-card').classList.remove('hidden');
       } catch (err) {
-        document.getElementById('item-count').textContent = 'Error';
-        box.innerHTML = `<div class="p-6 text-center font-mono text-xs text-red-600">Gagal memuat katalog: ${esc(err.message || err)}</div>`;
+        if (request !== catalogRequest) return;
+        console.error('[KAT-01] Gagal memuat katalog', err);
+        showBlockedState('Katalog belum dapat dimuat', 'Coba lagi sebentar. Jika masalah berlanjut, hubungi admin dengan kode KAT-01.');
+        document.getElementById('item-count').textContent = 'Belum tersedia';
       }
     }
 
@@ -301,7 +336,10 @@
       `;
     }
 
-    document.getElementById('search-input').addEventListener('input', renderList);
+    document.getElementById('search-input').addEventListener('input', () => {
+      clearTimeout(searchTimer);
+      searchTimer = setTimeout(renderList, 200);
+    });
     document.getElementById('only-priced').addEventListener('change', renderList);
     loadCatalog();
   </script>

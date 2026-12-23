@@ -6,10 +6,10 @@
   const label = button.textContent;
   let picking = false;
   let pending;
-  let lastFingerprint;
+  const scannedFiles = new Set();
 
   document.addEventListener('tx-draft-reset', () => {
-    lastFingerprint = null;
+    scannedFiles.clear();
     picking = false;
     pending?.abort();
   });
@@ -126,7 +126,9 @@
       row.classList.remove('bg-amber-50', 'border-amber-300');
       row.classList.add('bg-neutral-50', 'border-swiss-line');
     });
-    row.querySelector('.cart-subtotal').value = line.subtotal || Math.round(line.qty * line.unit_price);
+    const subtotal = line.subtotal;
+    row.querySelector('.cart-subtotal').value = Number.isFinite(subtotal)
+      ? subtotal : Math.round(line.qty * (Number(line.unit_price) || 0));
     return Boolean(item);
   }
 
@@ -160,7 +162,7 @@
     }
     let matched = 0;
     for (const line of nota.items) if (appendItem(line, fingerprint)) matched++;
-    lastFingerprint = fingerprint;
+    scannedFiles.add(fingerprint);
     syncAllCartSearchInputs();
     recalcGrandTotal();
     const count = nota.items.length;
@@ -173,7 +175,7 @@
     const companyId = requireCompanyId();
     if (!companyId) return;
     const fingerprint = [file.name, file.size, file.lastModified].join('|');
-    const replace = fingerprint === lastFingerprint;
+    const replace = scannedFiles.has(fingerprint);
     if (replace && !confirm('Foto ini sudah dipindai. Timpa baris hasil scan foto ini di keranjang?')) return;
     pending = new AbortController();
     const { signal } = pending;

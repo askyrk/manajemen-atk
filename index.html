@@ -911,7 +911,7 @@
           <div class="grid grid-cols-1 md:grid-cols-4 gap-4">
             <div>
               <label class="block font-mono text-[11px] uppercase mb-1">Jenis Transaksi</label>
-              <select id="tx-type" onchange="onTxTypeChange()" class="swiss-input font-semibold">
+              <select id="tx-type" onchange="changeTransactionType()" class="swiss-input font-semibold">
                 <option value="IN">STOK MASUK (BELI)</option>
                 <option value="OUT">STOK KELUAR (PAKAI / KIRIM)</option>
                 <option value="ADJUSTMENT" hidden disabled>STOCK OPNAME (PENYESUAIAN)</option>
@@ -959,6 +959,7 @@
 
           <div class="flex flex-col sm:flex-row sm:items-center justify-between border-t-2 border-swiss-ink pt-4 gap-3">
             <div class="font-mono text-sm">
+              <p id="tx-validation" role="status" class="text-xs text-red-700 empty:hidden"></p>
               <div id="tx-purchase-totals" class="hidden text-xs"></div>
               <span id="tx-total-label">TOTAL NILAI NOTA</span>: <strong id="tx-grand-total" class="text-lg">Rp 0</strong>
             </div>
@@ -1516,6 +1517,9 @@
             <p class="text-xs text-swiss-muted">Kosongkan kolom fisik untuk barang yang belum/tidak dihitung (tidak akan diubah ke 0).</p>
           </div>
           <div class="flex flex-wrap gap-2 no-print">
+            <button type="button" id="btn-so-refresh" onclick="refreshSOStock()" class="border border-swiss-ink px-3 py-2 text-xs font-mono font-bold disabled:opacity-50">
+              Segarkan stok sistem
+            </button>
             <button id="btn-so-blind" onclick="setSOMode('BLIND')" class="border border-swiss-ink px-3 py-2 text-xs font-mono font-bold bg-swiss-ink text-white">
               1. Input Blind
             </button>
@@ -1524,6 +1528,10 @@
             </button>
           </div>
         </div>
+
+        <p id="so-conflict" role="alert" class="hidden border border-red-300 bg-red-50 p-3 text-sm text-red-800">
+          Stok sistem perlu diperiksa ulang. Pilih “Segarkan stok sistem”, lalu tinjau selisih sebelum mengesahkan. Angka fisik tetap tersimpan.
+        </p>
 
         <!-- Ringkasan Rekonsiliasi (Hanya tampil saat Mode Rekonsiliasi) -->
         <div id="so-reconcile-summary" class="hidden space-y-4">
@@ -1747,7 +1755,7 @@
               <input type="number" id="item-avg-cost" min="0" step="any" oninput="onMarginInput()" class="swiss-input font-mono text-xs" placeholder="0" />
             </div>
             <div>
-              <label class="block font-mono text-[10px] text-swiss-muted mb-1">Target Margin (%)</label>
+              <label class="block font-mono text-[10px] text-swiss-muted mb-1">Target Margin (%) &lt; 100</label>
               <input type="number" id="item-margin-pct" step="any" oninput="onMarginInput()" class="swiss-input font-mono text-xs" placeholder="15" />
             </div>
             <div>
@@ -1853,8 +1861,8 @@
   </div>
   <script src="config.js"></script>
   <script src="supply-sso.js?v=1"></script>
-  <script src="app.js?v=7"></script>
-  <script src="ocr-nota.js"></script>
+  <script src="app.js?v=8"></script>
+  <script src="ocr-nota.js?v=2"></script>
   <!-- MODAL DAFTAR AKUN STAF -->
   <div id="modal-register" class="hidden fixed inset-0 bg-black/60 z-50 flex items-center justify-center p-4">
     <div class="bg-white border-2 border-swiss-ink w-full max-w-md p-6 space-y-4">

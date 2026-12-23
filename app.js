@@ -383,6 +383,7 @@ async function fetchDashboardData() {
       .order('id', { ascending: true }).limit(8)
   ]);
   if (recent.error) throw recent.error;
+  if (!Array.isArray(recent.data)) throw new Error('Daftar transaksi terbaru tidak lengkap.');
   return { activity, recent: recent.data };
 }
 
@@ -442,8 +443,40 @@ function generateRefNo(type) {
   return `${prefix}-${ym}-${rand}`;
 }
 
+function cartHasContent() {
+  return Array.from(document.querySelectorAll('#cart-rows .cart-row')).some(row =>
+    row.querySelector('.cart-item').value || Number(row.querySelector('.cart-subtotal').value) ||
+    row.dataset.missingItem || row.dataset.ocrFile) ||
+    Boolean(Number(document.getElementById('tx-shipping-cost')?.value));
+}
+
+function changeTransactionType() {
+  const select = document.getElementById('tx-type');
+  const previous = select.dataset.activeType || 'IN';
+  if (select.value === previous) return;
+  if (document.getElementById('btn-save-tx').disabled || (cartHasContent() &&
+      !confirm('Ganti jenis transaksi? Barang dan jumlah tetap ada. Harga, partner, ongkir, dan pembayaran akan diatur ulang.'))) {
+    select.value = previous;
+    return;
+  }
+  document.getElementById('tx-partner').value = '';
+  setPaymentFields();
+  for (const id of ['tx-shipping-cost', 'tx-shipping-note']) {
+    const input = document.getElementById(id);
+    if (input) input.value = id === 'tx-shipping-cost' ? '0' : '';
+  }
+  for (const row of document.querySelectorAll('#cart-rows .cart-row')) {
+    delete row.dataset.manualPrice;
+    row.dataset.priceReset = '1';
+    row.querySelector('.cart-subtotal').value = '0';
+  }
+  onTxTypeChange();
+}
+
 function onTxTypeChange() {
-  const type = document.getElementById('tx-type').value;
+  const select = document.getElementById('tx-type');
+  const type = select.value;
+  select.dataset.activeType = type;
   document.getElementById('tx-ref').value = generateRefNo(type);
   const label = document.getElementById('tx-partner-label');
   if (type === 'IN') label.textContent = 'Supplier / Toko';
@@ -484,13 +517,12 @@ function autoFillRowPrice(rowId) {
   const partnerId = document.getElementById('tx-partner').value || null;
   const qty = Number(row.querySelector('.cart-qty').value) || 0;
   const [factor, inputUnit] = row.querySelector('.cart-unit').value.split('|');
-  const info = !row.dataset.historicalUnit && contractPrice(itemId, partnerId, inputUnit) === null
-    ? window._partnerLastPrices[partnerId]?.[itemId] : null;
+  const info = !historicalLine(row) && contractPrice(itemId, partnerId, inputUnit) === null
+    ? window._partnerLastPrices[partnerCacheKey(partnerId)]?.[itemId] : null;
   setRowPriceHint(row, info
     ? `★ Harga terakhir instansi (${formatRupiah(info.unitPrice)}/satuan dasar • ${info.date})` : '');
   const autoSub = calculateAutoSellSubtotal(itemId, partnerId, qty, inputUnit, factor, info?.unitPrice);
   row.querySelector('.cart-subtotal').value = Math.round(autoSub);
-  recalcGrandTotal();
 }
 
 function resetCart() {
@@ -533,6 +565,7 @@ function setItemsAndRefreshCart(itemRes) {
     if (item && select.value) refreshCartUnits(row, item);
     else markMissingItem(row);
   }
+  recalcGrandTotal();
 }
 
 function addCartRow() {
@@ -595,6 +628,7 @@ function onCartItemChange(rowId) {
 
   if (!item) {
     if (row.dataset.editDetail === '1') markMissingItem(row);
+    recalcGrandTotal();
     row.querySelector('.cart-unit').innerHTML = '<option value="1|PCS">PCS</option>';
     return;
   }
@@ -653,6 +687,25 @@ function refreshCartUnits(row, item, itemChanged = false) {
   if (itemChanged || previousValue !== unitSelect.value) recallRowPrice(row);
 }
 
+function historicalLine(row) {
+  if (!row.dataset.historicalUnit || row.dataset.priceReset) return null;
+  return window._editingTxOrig?.transaction_items?.[row.dataset.detailIndex] || null;
+}
+
+function historicalQuantity(detail, type) {
+  if (detail.input_qty != null) return Number(detail.input_qty);
+  // Nota lama dapat menyimpan hanya jumlah dasar dan faktor konversi.
+  const qty = Number(detail.base_qty) / (Number(detail.conversion_factor) || 1);
+  return type === 'ADJUSTMENT' ? qty : Math.abs(qty);
+}
+
+function historicalSubtotal(detail, qty) {
+  const initial = Math.abs(historicalQuantity(detail, window._editingTxOrig?.type));
+  const value = Number(detail.subtotal ?? 0);
+  if (!initial || Math.abs(qty) === initial) return value;
+  return Math.round(value * Math.abs(qty) / initial);
+}
+
 function recalcRow(rowId, updatePrice = true) {
   const row = document.getElementById(rowId);
   const qty = Number(row.querySelector('.cart-qty').value) || 0;
@@ -660,21 +713,79 @@ function recalcRow(rowId, updatePrice = true) {
   const baseQty = qty * (Number(factor) || 1);
   const preview = row.querySelector('.cart-base-preview');
   if (preview) preview.textContent = `= ${baseQty} base`;
-  if (updatePrice) autoFillRowPrice(rowId);
+  if (!updatePrice) return;
+  const detail = historicalLine(row);
+  if (detail && row.dataset.manualPrice !== '1') {
+    row.querySelector('.cart-subtotal').value = historicalSubtotal(detail, qty);
+  } else {
+    autoFillRowPrice(rowId);
+  }
+  recalcGrandTotal();
+}
+
+// Satu sumber untuk pratinjau total dan rincian yang dikirim saat simpan.
+function validateCart() {
+  const type = document.getElementById('tx-type').value;
+  const purchase = type === 'IN';
+  const adjustment = type === 'ADJUSTMENT' && userCanAccessTab('stockopname');
+  const ship = document.getElementById('tx-shipping-cost');
+  const shipping = adjustment ? 0 : Number(ship?.value || 0);
+  let issue = '';
+  if (!adjustment && (ship?.validity.badInput || !Number.isFinite(shipping) || shipping < 0)) {
+    issue = 'Ongkir harus berupa angka nol atau lebih.';
+  }
+  const items = [];
+  const outgoing = [];
+  let subtotal = 0;
+  for (const row of document.querySelectorAll('#cart-rows .cart-row')) {
+    const itemId = row.querySelector('.cart-item').value;
+    const inputQty = Number(row.querySelector('.cart-qty').value);
+    const [factorStr, inputUnit] = row.querySelector('.cart-unit').value.split('|');
+    const factor = Number(factorStr);
+    const price = row.querySelector('.cart-subtotal');
+    const value = Number(price.value);
+    if (!itemId) {
+      if (row.dataset.missingItem) issue ||= 'Pilih barang pengganti atau hapus baris bertanda merah.';
+      else if (row.dataset.ocrUnmatched) issue ||= 'Pilih barang atau hapus baris kuning hasil scan sebelum menyimpan.';
+      else if (price.validity.badInput || value !== 0) issue ||= 'Pilih barang untuk baris berharga atau kosongkan nominalnya.';
+      continue;
+    }
+    if (!Number.isFinite(inputQty) || !inputQty || (inputQty < 0 && !adjustment)) {
+      issue ||= 'Jumlah harus lebih dari nol, kecuali pengurangan stok saat penyesuaian.';
+      continue;
+    }
+    if (!inputUnit || !Number.isFinite(factor) || factor <= 0 || !Number.isFinite(inputQty * factor)) {
+      issue ||= 'Periksa satuan dan faktor konversi barang.';
+      continue;
+    }
+    const line = { item_id: itemId, input_qty: inputQty, input_unit: inputUnit, conversion_factor: factor, subtotal: value };
+    if (type === 'OUT' && !canViewPrices()) {
+      const old = historicalLine(row);
+      if (old) line.subtotal = historicalSubtotal(old, inputQty);
+      else outgoing.push(line);
+    }
+    if (price.validity.badInput || !Number.isFinite(line.subtotal) || line.subtotal < 0) {
+      issue ||= 'Subtotal barang harus berupa angka nol atau lebih.';
+      continue;
+    }
+    subtotal += line.subtotal;
+    items.push(line);
+  }
+  const total = subtotal + (purchase ? shipping : 0);
+  if (!Number.isFinite(total)) issue ||= 'Total nota tidak valid.';
+  return { purchase, items, outgoing, shipping, subtotal, total, issue };
 }
 
 function recalcGrandTotal() {
-  let total = 0;
-  document.querySelectorAll('.cart-subtotal').forEach(el => {
-    total += Number(el.value) || 0;
-  });
-  const purchase = document.getElementById('tx-type').value === 'IN';
-  const shipping = purchase ? Math.max(0, Number(document.getElementById('tx-shipping-cost')?.value) || 0) : 0;
+  const cart = validateCart();
+  const { purchase, subtotal, total, shipping, issue } = cart;
+  document.getElementById('tx-validation').textContent = issue;
   const breakdown = document.getElementById('tx-purchase-totals');
   breakdown.classList.toggle('hidden', !purchase || !canViewPrices());
-  breakdown.textContent = `Subtotal Barang: ${formatRupiah(total)} • Ongkir: ${formatRupiah(shipping)}`;
+  breakdown.textContent = `Subtotal Barang: ${formatRupiah(subtotal)} • Ongkir: ${formatRupiah(shipping)}`;
   document.getElementById('tx-total-label').textContent = purchase ? 'TOTAL AKHIR' : 'TOTAL NILAI NOTA';
-  document.getElementById('tx-grand-total').textContent = formatRupiah(total + shipping);
+  document.getElementById('tx-grand-total').textContent = issue ? '—' : formatRupiah(total);
+  return cart;
 }
 
 function compressImageToBase64(file, maxWidth = 1280, quality = 0.75) {
@@ -778,6 +889,9 @@ async function submitTransaction(txId) {
   btn.disabled = true;
   try {
     checkTransactionAccess(document.getElementById('tx-type').value);
+    if (txId && !window._editingTxUpdatedAt) throw new Error('Versi nota tidak tersedia. Muat ulang nota sebelum mengedit.');
+    const { issue } = recalcGrandTotal();
+    if (issue) return showToast(issue, 'error');
     const sequence = partnerPriceSequence;
     const partner = document.getElementById('tx-partner').value;
     if (canRecallPrice(partner, sequence)) {
@@ -870,33 +984,8 @@ async function persistTransaction(txId, companyId, btn) {
   }
 
   checkTransactionAccess(type);
-  const itemsPayload = [];
-  const outgoing = [];
-  for (const r of rows) {
-    const itemId = r.querySelector('.cart-item').value;
-    const inputQty = Number(r.querySelector('.cart-qty').value);
-    const [factorStr, inputUnit] = r.querySelector('.cart-unit').value.split('|');
-    const factor = Number(factorStr);
-    const subtotal = Number(r.querySelector('.cart-subtotal').value);
-
-    if (!itemId) continue;
-    if (!inputQty || (type !== 'ADJUSTMENT' && inputQty <= 0)) {
-      return showToast('Qty harus lebih dari 0 (kecuali Stock Opname boleh negatif).', 'error');
-    }
-
-    if (!Number.isFinite(inputQty) || !Number.isFinite(factor) || factor <= 0 || !Number.isFinite(subtotal)) {
-      return showToast('Periksa jumlah, satuan, dan subtotal barang.', 'error');
-    }
-    const line = { item_id: itemId, input_qty: inputQty, input_unit: inputUnit, conversion_factor: factor, subtotal };
-    if (type === 'OUT' && !canViewPrices()) {
-      const old = original?.type === 'OUT' && r.dataset.historicalUnit
-        ? original.transaction_items[r.dataset.detailIndex] : null;
-      if (old && Number(old.input_qty) === inputQty) line.subtotal = Number(old.subtotal || 0);
-      else outgoing.push(line);
-    }
-    itemsPayload.push(line);
-  }
-
+  const { items: itemsPayload, outgoing, shipping, issue } = recalcGrandTotal();
+  if (issue) return showToast(issue, 'error');
   if (itemsPayload.length === 0) {
     return showToast('Pilih minimal 1 barang di daftar keranjang.', 'error');
   }
@@ -906,7 +995,6 @@ async function persistTransaction(txId, companyId, btn) {
     return showToast('Nota masih memiliki piutang. Minta pengguna dengan akses piutang untuk mengeditnya.', 'error');
   }
   const status = type !== 'OUT' ? null : useAR ? document.getElementById('tx-ar-status')?.value || 'PAID' : 'PAID';
-  const shipping = type === 'ADJUSTMENT' ? 0 : Math.max(0, Number(document.getElementById('tx-shipping-cost')?.value) || 0);
   const shippingNote = document.getElementById('tx-shipping-note')?.value.trim();
   const args = {
     p_company_id: companyId, p_reference_no: refNo, p_transaction_date: txDate,
@@ -919,10 +1007,16 @@ async function persistTransaction(txId, companyId, btn) {
   };
   if (txId) {
     args.p_transaction_id = txId;
-    args.p_expected_updated_at = window._editingTxUpdatedAt || null;
+    if (!window._editingTxUpdatedAt || window._editingTxUpdatedAt !== original?.updated_at) {
+      throw new Error('Versi nota tidak sesuai. Muat ulang nota sebelum mengedit.');
+    }
+    args.p_expected_updated_at = window._editingTxUpdatedAt;
   }
 
-  if (outgoing.length) await priceOutgoingLines(outgoing, partnerId, companyId);
+  if (outgoing.length) {
+    await priceOutgoingLines(outgoing, partnerId, companyId);
+    if (outgoing.some(line => !Number.isFinite(line.subtotal) || line.subtotal < 0)) throw new Error('Harga jual tidak valid.');
+  }
   const urls = parseReceiptUrls(original?.receipt_url);
   for (const file of receiptFiles) {
     btn.textContent = 'Mengupload foto nota...';
@@ -1001,23 +1095,27 @@ delegateActions(document.getElementById('tx-history-body'), {
 });
 
 let historyRequest = 0;
+
+function fetchHistory(month) {
+  return fetchAllPaged(() => filterMonth(companyRead('transactions',
+    'id, updated_at, transaction_date, type, reference_no, partner_id, receipt_url, partners(name)'), month)
+    .order('transaction_date', { ascending: false }).order('created_at', { ascending: false }));
+}
+
 async function loadTransactionHistory() {
   const request = ++historyRequest;
   const month = document.getElementById('filter-tx-month').value;
   const tbody = document.getElementById('tx-history-body');
   tbody.innerHTML = '<tr><td colspan="6" class="p-4">Memuat transaksi...</td></tr>';
   try {
-    const rows = await fetchAllPaged(() => filterMonth(companyRead('transactions',
-      'id, transaction_date, type, reference_no, partner_id, receipt_url, partners(name)'), month)
-      .order('transaction_date', { ascending: false }).order('created_at', { ascending: false }));
+    const rows = await fetchHistory(month);
     if (request !== historyRequest) return;
     state.transactions = rows;
     renderTransactionsTable();
   } catch (err) {
     if (request !== historyRequest) return;
-    state.transactions = [];
-    tbody.innerHTML = '<tr><td colspan="6" class="p-4">Riwayat gagal dimuat.</td></tr>';
-    showToast('Gagal memuat riwayat: ' + err.message, 'error');
+    renderTransactionsTable();
+    showToast('Gagal memuat riwayat. Data sebelumnya dipertahankan. ' + err.message, 'error');
   }
 }
 
@@ -1148,6 +1246,12 @@ async function deleteTransaction(txId, refNo) {
   if (!companyId) return;
   if (!confirm(`Hapus transaksi ${refNo}? Stok barang akan otomatis dikembalikan seperti semula.`)) return;
   const tx = state.transactions.find(t => t.id === txId);
+  if (!tx?.updated_at) return showToast('Versi nota tidak tersedia. Segarkan daftar transaksi terlebih dahulu.', 'error');
+  const latest = await companyRead('transactions', 'updated_at').eq('id', txId).maybeSingle();
+  if (companyId !== getActiveCompanyId() || !canDeleteTransaction()) return;
+  if (latest.error || latest.data?.updated_at !== tx.updated_at) {
+    return showToast('Versi nota berubah atau tidak dapat diverifikasi. Segarkan daftar sebelum menghapus.', 'error');
+  }
   const { data, error } = await db.rpc('supply_delete_transaction', {
     p_company_id: companyId, p_transaction_id: txId
   });
@@ -1167,28 +1271,37 @@ function updatePriceWarning(cost, sell) {
   warn.classList.toggle('hidden', !(sell > 0 && cost > 0 && sell < cost));
 }
 
+function marginPercent(cost, sell) {
+  if (!(cost > 0 && sell > 0)) return null;
+  const pct = (sell - cost) / sell * 100;
+  // Pembulatan satu desimal tidak boleh membuat margin sah menjadi 100%.
+  return pct.toFixed(1) === '100.0' ? String(pct) : pct.toFixed(1);
+}
+
+function validMargin() {
+  const field = document.getElementById('item-margin-pct');
+  const valid = !field.validity.badInput && (field.value === '' || (Number.isFinite(field.valueAsNumber) && field.valueAsNumber < 100));
+  field.setCustomValidity(valid ? '' : 'Target margin harus kurang dari 100%.');
+  return valid;
+}
+
 function onMarginInput() {
   const cost = Number(document.getElementById('item-avg-cost').value) || 0;
-  const pctRaw = document.getElementById('item-margin-pct').value;
-  if (pctRaw !== '' && cost > 0) {
-    const pct = Number(pctRaw) || 0;
-    const sell = Math.round(cost * (1 + pct / 100));
-    document.getElementById('item-sell-price').value = sell;
-    updatePriceWarning(cost, sell);
-  } else {
-    updatePriceWarning(cost, Number(document.getElementById('item-sell-price').value) || 0);
+  const target = document.getElementById('item-margin-pct');
+  if (!validMargin()) {
+    target.reportValidity();
+    return;
   }
+  const sell = document.getElementById('item-sell-price');
+  if (target.value !== '' && cost > 0) sell.value = Math.round(cost / (1 - target.valueAsNumber / 100));
+  updatePriceWarning(cost, Number(sell.value));
 }
 
 function onSellPriceInput() {
-  const cost = Number(document.getElementById('item-avg-cost').value) || 0;
-  const sell = Number(document.getElementById('item-sell-price').value) || 0;
-  if (cost > 0 && sell > 0) {
-    const pct = (((sell - cost) / cost) * 100).toFixed(1);
-    document.getElementById('item-margin-pct').value = pct;
-  } else {
-    document.getElementById('item-margin-pct').value = '';
-  }
+  const cost = Number(document.getElementById('item-avg-cost').value);
+  const sell = Number(document.getElementById('item-sell-price').value);
+  document.getElementById('item-margin-pct').value = marginPercent(cost, sell) ?? '';
+  validMargin();
   updatePriceWarning(cost, sell);
 }
 
@@ -1228,7 +1341,9 @@ function openItemModal(itemId = null) {
   document.querySelectorAll('#form-item .price-sensitive input').forEach(el => { el.disabled = !canViewPrices(); });
   const cost = document.getElementById('item-avg-cost');
   cost.dataset.initialCost = cost.value;
+  validMargin();
   document.getElementById('modal-item').classList.remove('hidden');
+  loadItemSellPriceHistory(itemId);
 }
 
 function closeItemModal() {
@@ -1261,6 +1376,7 @@ document.getElementById('form-item').addEventListener('submit', async (e) => {
   const companyId = requireModuleCompany('items');
   if (!companyId) return;
   const priced = canViewPrices();
+  if (priced && !validMargin()) return showToast('Target margin harus kurang dari 100%.', 'error');
   const generation = itemModalGeneration;
   const id = document.getElementById('item-id').value;
   const initialNames = new Set(modalUnitNames);
@@ -1417,9 +1533,9 @@ async function loadStockCard() {
     data = await fetchAllPaged(() => companyRead('transaction_items',
       `transaction_type, input_qty, input_unit, base_qty, ${canViewPrices() ? 'subtotal,' : ''} transactions(reference_no, transaction_date, partners(name))`)
       .eq('item_id', itemId).order('created_at', { ascending: false }));
-    if (request !== stockCardRequest) return;
+    if (request !== stockCardRequest || document.getElementById('report-item-select').value !== itemId) return;
   } catch (err) {
-    if (request !== stockCardRequest) return;
+    if (request !== stockCardRequest || document.getElementById('report-item-select').value !== itemId) return;
     tbody.innerHTML = '<tr><td colspan="7" class="p-4">Kartu stok gagal dimuat.</td></tr>';
     return showToast(err.message, 'error');
   }
@@ -1991,6 +2107,7 @@ async function loadRecapData() {
     recapState.rawItems = data || [];
     processAndRenderRecap();
   } catch (err) {
+    if (request !== recapRequest) return;
     showToast('Gagal memuat rekap: ' + err.message, 'error');
   }
 }
@@ -2260,6 +2377,7 @@ async function loadPriceAnalysis() {
     updatePriceKPIs();
     renderPriceAnalysisTable();
   } catch (err) {
+    if (request !== analysisRequest) return;
     showToast('Gagal memuat analisa harga: ' + err.message, 'error');
   }
 }
@@ -2519,6 +2637,8 @@ function renderPartnerPricesTable() {
   const tbody = document.getElementById('partner-prices-body');
   if (!tbody) return;
 
+  const itemsById = new Map(state.items.map(item => [item.id, item]));
+  const partnersById = new Map(state.partners.map(partner => [partner.id, partner]));
   const filtered = state.partnerPrices.filter(pp => !filterId || pp.partner_id === filterId);
   if (filtered.length === 0) {
     tbody.innerHTML = '<tr><td colspan="7" class="p-5 text-center font-mono text-swiss-muted">Belum ada harga khusus yang diatur.</td></tr>';
@@ -2526,7 +2646,8 @@ function renderPartnerPricesTable() {
   }
 
   tbody.innerHTML = filtered.map(pp => {
-    const item = pp.items || {};
+    const item = itemsById.get(pp.item_id) || {};
+    const partner = partnersById.get(pp.partner_id);
     const unitName = pp.unit_name || item.base_unit || 'PCS';
     const matchedUnit = (item.item_units || []).find(u => String(u.unit_name).toUpperCase() === String(unitName).toUpperCase());
     const factor = matchedUnit ? Number(matchedUnit.conversion_factor) : 1;
@@ -2536,15 +2657,14 @@ function renderPartnerPricesTable() {
       ? Number(matchedUnit.sell_price)
       : ((Number(item.default_sell_price) || 0) * factor);
     const custom = Number(pp.custom_price) || 0;
-    const profit = custom - unitCost;
-    const margin = custom > 0 && unitCost > 0 ? ((profit / custom) * 100).toFixed(1) : null;
+    const margin = marginPercent(unitCost, custom);
     const isLoss = unitCost > 0 && custom < unitCost;
 
     return `
       <tr class="hover:bg-neutral-50">
         <td class="p-2.5">
-          <div class="font-semibold">${escapeHtml(pp.partners?.name || '-')}</div>
-          <div class="font-mono text-[10px] text-swiss-muted">${escapeHtml(pp.notes || pp.partners?.type || '')}</div>
+          <div class="font-semibold">${escapeHtml(partner?.name || '-')}</div>
+          <div class="font-mono text-[10px] text-swiss-muted">${escapeHtml(pp.notes || partner?.type || '')}</div>
         </td>
         <td class="p-2.5">
           <div class="font-semibold">${escapeHtml(item.name || '-')}</div>
@@ -2699,6 +2819,7 @@ async function loadProfitAnalysis() {
       }).join('');
     }
   } catch (err) {
+    if (request !== profitRequest) return;
     showToast('Gagal menghitung analisa laba: ' + err.message, 'error');
   }
 }
@@ -2726,16 +2847,25 @@ function getSODraftKey() {
 }
 
 function emptySODraft() {
-  return { mode: 'BLIND', date: getLocalDateString(), notes: '', counts: {} };
+  return { mode: 'BLIND', date: getLocalDateString(), notes: '', counts: {}, expected: {}, conflict: false };
 }
 
 let soDraft = emptySODraft();
 let soDraftOwner = null;
 
+function snapshotSOStock(items) {
+  return Object.fromEntries(items.map(item => [item.id, Number(item.current_stock ?? 0)]));
+}
+
+function expectedSOStock(item) {
+  return soDraft.expected[item.id] ?? Number(item.current_stock ?? 0);
+}
+
 function loadSODraftFromStorage() {
   soDraftOwner = getSODraftKey();
   soDraft = emptySODraft();
   if (!soDraftOwner) return;
+  soDraft.expected = snapshotSOStock(state.items);
   try {
     const parsed = JSON.parse(localStorage.getItem(soDraftOwner));
     if (!parsed) return;
@@ -2743,7 +2873,9 @@ function loadSODraftFromStorage() {
       mode: parsed.mode === 'RECONCILE' ? 'RECONCILE' : 'BLIND',
       date: parsed.date || getLocalDateString(),
       notes: parsed.notes || '',
-      counts: parsed.counts || {}
+      counts: parsed.counts || {},
+      expected: { ...soDraft.expected, ...parsed.expected },
+      conflict: Boolean(parsed.conflict || (!parsed.expected && Object.keys(parsed.counts || {}).length))
     };
   } catch {
     showToast('Draft Stock Opname tidak dapat dibaca.', 'error');
@@ -2778,7 +2910,11 @@ function saveSODraftMeta() {
 
 function loadStockOpname() {
   if (!userCanAccessTab('stockopname')) return;
-  loadSODraftFromStorage();
+  if (soDraftOwner !== getSODraftKey()) loadSODraftFromStorage();
+  for (const item of state.items) {
+    if (!Object.hasOwn(soDraft.expected, item.id)) soDraft.expected[item.id] = Number(item.current_stock ?? 0);
+  }
+  document.getElementById('so-conflict').classList.toggle('hidden', !soDraft.conflict);
 
   const catSelect = document.getElementById('so-filter-cat');
   if (catSelect) {
@@ -2851,7 +2987,7 @@ function getSOFilteredItems() {
 
     if (onlyDiff) {
       if (!hasCount) return false;
-      const diff = Number(entry.qty) - Number(item.current_stock || 0);
+      const diff = Number(entry.qty) - expectedSOStock(item);
       if (diff === 0) return false;
     }
     return true;
@@ -2865,7 +3001,7 @@ function updateSOKPIs() {
     const entry = soDraft.counts[item.id];
     if (entry && entry.qty !== '' && entry.qty !== null && entry.qty !== undefined) {
       counted++;
-      const diff = Number(entry.qty) - Number(item.current_stock || 0);
+      const diff = Number(entry.qty) - expectedSOStock(item);
       if (diff === 0) {
         matched++;
       } else {
@@ -2935,7 +3071,7 @@ function renderSOTable() {
   tbody.innerHTML = items.map(item => {
     const entry = soDraft.counts[item.id] || { qty: '', note: '' };
     const hasCount = entry.qty !== '' && entry.qty !== null && entry.qty !== undefined;
-    const sysStock = Number(item.current_stock) || 0;
+    const sysStock = expectedSOStock(item);
     const diff = hasCount ? (Number(entry.qty) - sysStock) : null;
     const diffVal = diff !== null ? diff * (Number(item.avg_cost) || 0) : 0;
 
@@ -3013,6 +3149,7 @@ function onSOInputChange(itemId, field, value, reRender = false) {
 function clearSODraft() {
   if (!confirm('Hapus seluruh isi Draft Stock Opname lokal? Data stok di sistem tidak akan terpengaruh.')) return;
   if (!removeSODraft(getSODraftKey())) return;
+  soDraftOwner = null;
   document.getElementById('so-excel-upload').value = '';
   loadStockOpname();
   showToast('Draft Stock Opname berhasil dihapus.');
@@ -3099,7 +3236,7 @@ function exportSOReconcileCSV() {
   state.items.forEach(item => {
     const entry = soDraft.counts[item.id];
     if (!entry || entry.qty === '' || entry.qty === null || entry.qty === undefined) return;
-    const sys = Number(item.current_stock) || 0;
+    const sys = expectedSOStock(item);
     const phys = Number(entry.qty);
     const diff = phys - sys;
     const val = diff * (Number(item.avg_cost) || 0);
@@ -3114,88 +3251,84 @@ function exportSOReconcileCSV() {
   downloadCSV(`Draft_Rekonsiliasi_SO_${soDraft.date || new Date().toISOString().split('T')[0]}.csv`, [header, ...rows]);
 }
 
-async function finalizeStockOpname() {
-  const companyId = requireModuleCompany('stockopname');
-  if (!companyId) return;
-  const draftKey = getSODraftKey();
-  if (!draftKey || draftKey !== soDraftOwner) {
-    return showToast('Buka ulang Stock Opname untuk memuat draft pengguna aktif.', 'error');
-  }
-  const adjustments = [];
-  state.items.forEach(item => {
-    const entry = soDraft.counts[item.id];
-    if (!entry || entry.qty === '' || entry.qty === null || entry.qty === undefined) return;
-    const sys = Number(item.current_stock) || 0;
-    const phys = Number(entry.qty);
-    const diff = phys - sys;
-    if (diff !== 0) {
-      adjustments.push({
-        item,
-        diff,
-        cost: Number(item.avg_cost) || 0
-      });
-    }
-  });
-
-  if (adjustments.length === 0) {
-    return showToast('Tidak ada selisih stok untuk disahkan (semua barang yang dihitung sudah cocok).');
-  }
-
-  const ok = confirm(
-    `Sahkan hasil Stock Opname ini?\n\n` +
-    `• ${adjustments.length} barang yang berselisih akan disesuaikan otomatis di stok gudang.\n` +
-    `• Barang yang tidak dihitung / sudah cocok tidak akan diubah.\n` +
-    `• Tercatat sebagai 1 bukti transaksi ADJUSTMENT (bisa dihapus kembali dari menu 02 jika perlu).`
-  );
-  if (!ok) return;
-
-  const btn = document.getElementById('btn-so-finalize');
-  if (btn.disabled) return;
+async function refreshSOStock() {
+  const key = getSODraftKey();
+  const btn = document.getElementById('btn-so-refresh');
+  if (!key || key !== soDraftOwner || !userCanAccessTab('stockopname') || btn.disabled) return;
+  const draft = soDraft;
   btn.disabled = true;
-  btn.textContent = 'Menyimpan SO...';
-
   try {
-    const txDate = document.getElementById('so-date').value || getLocalDateString();
-    const notes = (document.getElementById('so-notes').value || '').trim() || 'Penyesuaian Hasil Stock Opname';
-    const refNo = generateRefNo('ADJUSTMENT').replace('ADJ-', 'SO-');
-
-    if (!canViewPrices()) {
-      for (let start = 0; start < adjustments.length; start += 100) {
-        assertActiveCompany(companyId);
-        const batch = adjustments.slice(start, start + 100);
-        const costs = await fetchAllPaged(() => companyRead('items', 'id, avg_cost').in('id', batch.map(a => a.item.id)));
-        for (const adjustment of batch) {
-          const stored = costs.find(row => row.id === adjustment.item.id);
-          if (!stored) throw new Error('Barang Stock Opname tidak ditemukan.');
-          adjustment.cost = Number(stored.avg_cost) || 0;
-        }
-      }
+    const rows = await fetchAllPaged(() => companyRead('items', 'id, current_stock').order('sku'));
+    if (key !== getSODraftKey() || draft !== soDraft) return;
+    const refreshed = snapshotSOStock(rows);
+    if (Object.keys(draft.counts).some(id => !Number.isFinite(refreshed[id]))) {
+      throw new Error('Ada barang draf yang tidak ditemukan. Periksa Master Barang.');
     }
-    if (draftKey !== getSODraftKey() || !userCanAccessTab('stockopname')) {
-      throw new Error('Akses atau perusahaan Stock Opname berubah.');
-    }
-    const { error } = await db.rpc('supply_create_transaction', {
-      p_company_id: companyId, p_reference_no: refNo, p_transaction_date: txDate,
-      p_type: 'ADJUSTMENT', p_partner_id: null, p_notes: notes, p_receipt_url: null,
-      p_payment_status: null, p_due_date: null, p_shipping_cost: 0, p_shipping_note: null,
-      p_items: adjustments.map(a => ({
-        item_id: a.item.id, input_qty: a.diff, input_unit: a.item.base_unit,
-        conversion_factor: 1, subtotal: Math.round(Math.abs(a.diff) * a.cost)
-      }))
-    });
-    if (error) throw error;
-
-    removeSODraft(draftKey);
-    if (draftKey !== getSODraftKey()) return;
-    soDraft = emptySODraft();
-
-    showToast(`Stock Opname ${refNo} disahkan! (${adjustments.length} barang disesuaikan)`);
-    await loadAllData();
+    draft.expected = refreshed;
+    draft.conflict = false;
+    draft.mode = 'RECONCILE';
+    persistSODraft();
     loadStockOpname();
+    showToast('Stok sistem diperbarui. Periksa kembali selisih sebelum mengesahkan.');
   } catch (err) {
-    showToast('Gagal mengesahkan SO: ' + err.message, 'error');
+    if (draft === soDraft) showToast('Gagal menyegarkan stok: ' + err.message, 'error');
   } finally {
     btn.disabled = false;
+  }
+}
+
+async function finalizeStockOpname() {
+  const companyId = requireModuleCompany('stockopname');
+  const btn = document.getElementById('btn-so-finalize');
+  if (!companyId || btn.disabled || document.getElementById('btn-so-refresh').disabled) return;
+  const key = getSODraftKey();
+  const draft = soDraft;
+  if (!key || key !== soDraftOwner) return showToast('Buka ulang draf Stock Opname pengguna aktif.', 'error');
+  if (draft.conflict) return showToast('Segarkan stok sistem dan periksa selisih terlebih dahulu.', 'error');
+
+  const items = [];
+  for (const [id, entry] of Object.entries(draft.counts)) {
+    if (entry.qty === '' || entry.qty == null) continue;
+    const expected = draft.expected[id];
+    const physical = Number(entry.qty);
+    if (!Number.isFinite(expected)) return showToast('Segarkan stok sistem sebelum mengesahkan.', 'error');
+    if (!Number.isFinite(physical) || physical < 0) {
+      return showToast('Jumlah stok fisik harus berupa angka nol atau lebih.', 'error');
+    }
+    items.push({ item_id: id, expected_stock: expected, physical_stock: physical });
+  }
+  if (!items.length) return showToast('Belum ada barang yang dihitung.', 'error');
+  if (!confirm(`Sahkan hasil Stock Opname untuk ${items.length} barang? Stok akan diperiksa kembali oleh sistem.`)) return;
+  const tab = document.getElementById('tab-stockopname');
+  btn.disabled = tab.inert = true;
+  btn.textContent = 'Menyimpan SO...';
+  try {
+    const { error } = await db.rpc('supply_finalize_stock_opname', {
+      p_company_id: companyId,
+      p_reference_no: generateRefNo('ADJUSTMENT').replace('ADJ-', 'SO-'),
+      p_transaction_date: document.getElementById('so-date').value || getLocalDateString(),
+      p_notes: document.getElementById('so-notes').value.trim() || 'Penyesuaian Hasil Stock Opname',
+      p_items: items
+    });
+    if (error) throw error;
+    if (key !== getSODraftKey() || draft !== soDraft) return;
+    removeSODraft(key);
+    soDraft = emptySODraft();
+    soDraftOwner = null;
+    showToast('Stock Opname berhasil disahkan.');
+    await loadAllData();
+    if (key === getSODraftKey()) loadStockOpname();
+  } catch (err) {
+    if (key !== getSODraftKey() || draft !== soDraft) return;
+    if (String(err.code) === '40001' || /STOCK_CONFLICT/i.test([err.code, err.message, err.details].join(' '))) {
+      draft.conflict = true;
+      persistSODraft();
+      document.getElementById('so-conflict').classList.remove('hidden');
+      return showToast('Stok sistem berubah. Segarkan stok sistem dan periksa selisih. Input fisik tetap tersimpan.', 'error');
+    }
+    showToast('Gagal mengesahkan SO: ' + err.message, 'error');
+  } finally {
+    btn.disabled = tab.inert = false;
     btn.textContent = 'Sahkan & Sesuaikan Stok →';
   }
 }
@@ -3348,13 +3481,14 @@ function applyTheme(theme) {
 
 function toggleDarkMode() {
   const next = document.documentElement.classList.contains('dark') ? 'light' : 'dark';
-  localStorage.setItem('atk_theme', next);
+  try { localStorage.setItem('atk_theme', next); } catch { /* Tema sesi ini tetap bisa diubah. */ }
   applyTheme(next);
   renderDashboardChart();
 }
 
 function initTheme() {
-  const saved = localStorage.getItem('atk_theme') || 'light';
+  let saved = 'light';
+  try { saved = localStorage.getItem('atk_theme') || 'light'; } catch { /* Gunakan tema bawaan. */ }
   applyTheme(saved);
 }
 
@@ -3520,9 +3654,11 @@ function buildCommandList(query) {
           label: `[${i.sku}] ${i.name}`,
           meta: `Stok: ${formatStockPlain(i)}`,
           run: () => {
-            switchTab('reports');
             const sel = document.getElementById('report-item-select');
-            if (sel) { sel.value = i.id; loadStockCard(); }
+            sel.value = i.id;
+            const input = sel.closest('.ss-wrap')?.querySelector('.ss-input');
+            if (input) input.value = sel.selectedOptions[0]?.textContent.trim() || '';
+            switchTab('reports');
             closeCommandPalette();
           }
         }))
@@ -3803,7 +3939,7 @@ async function saveUserPermissions(userId) {
 
   function syncInputFromSelect(sel, input) {
     const chosen = sel.options[sel.selectedIndex];
-    if (chosen && chosen.value) {
+    if (chosen && (chosen.value || /^semua\b/i.test(chosen.textContent.trim()))) {
       input.value = chosen.textContent.trim();
     } else {
       input.value = '';
@@ -3837,7 +3973,8 @@ async function saveUserPermissions(userId) {
     const terms = (query || '').trim().toLowerCase().split(/\s+/).filter(Boolean);
 
     filteredOpts = Array.from(activeSelect.options).filter(opt => {
-      if (!opt.value) return false;
+      if (opt.disabled || opt.hidden) return false;
+      if (!opt.value && !/^semua\b/i.test(opt.textContent.trim())) return false;
       if (terms.length === 0) return true;
       const text = opt.textContent.toLowerCase();
       return terms.every(t => text.includes(t));
@@ -4968,22 +5105,27 @@ async function loadAllData(forceFull = false) {
     (priced ? 'avg_cost, default_sell_price, item_units(unit_name, conversion_factor, sell_price)'
       : 'item_units(unit_name, conversion_factor)');
   try {
-    const [items, categories, partners, prices, dashboard] = await Promise.all([
+    const history = reloadTransactions && userCanAccessTab('transactions') ? ++historyRequest : null;
+    const [items, categories, partners, prices, dashboard, transactions] = await Promise.all([
       needsItems ? fetchAllPaged(() => companyRead('items', itemColumns).eq('item_units.company_id', companyId).order('name')) : [],
       needsCategories && (full || isOpen('items')) && fetchAllPaged(() => companyRead('categories', 'id, name, code_prefix').order('name')),
       needsPartners && full && fetchAllPaged(() => companyRead('partners', 'id, name, type, phone').order('name')),
       full && priced && (userCanAccessTab('transactions') || userCanAccessTab('pricing')) &&
         fetchAllPaged(() => companyRead('partner_prices', userCanAccessTab('pricing')
-          ? 'id, partner_id, item_id, unit_name, custom_price, notes, partners(name, type), items(sku, name, base_unit, avg_cost, default_sell_price, item_units(unit_name, conversion_factor, sell_price))'
+          ? 'id, partner_id, item_id, unit_name, custom_price, notes'
           : 'partner_id, item_id, unit_name, custom_price').order('updated_at', { ascending: false })),
       reloadTransactions && userCanAccessTab('dashboard') && fetchDashboardData(),
-      reloadTransactions && userCanAccessTab('transactions') && loadTransactionHistory(),
+      history && fetchHistory(document.getElementById('filter-tx-month').value),
       isOpen('reports') && loadReceiptGallery()
     ]);
     if (request !== dataRequest || getActiveCompanyId() !== companyId) return;
     if (categories) state.categories = categories;
     if (partners) state.partners = partners;
     if (full || !priced) state.partnerPrices = prices || [];
+    if (history === historyRequest) {
+      state.transactions = transactions;
+      renderTransactionsTable();
+    }
     if (dashboard) {
       state.dashboardTransactions = dashboard.activity;
       state.recentTransactions = dashboard.recent;
@@ -4998,7 +5140,9 @@ async function loadAllData(forceFull = false) {
     if (userCanAccessTab('items')) renderItemsTable();
     if (full || categories) populateDropdowns();
   } catch (err) {
-    if (request === dataRequest) showToast('Gagal memuat data: ' + err.message, 'error');
+    if (request !== dataRequest) return;
+    if (window._supplyBooted && userCanAccessTab('transactions')) renderTransactionsTable();
+    showToast('Gagal memuat data. ' + (window._supplyBooted ? 'Data sebelumnya dipertahankan. ' : '') + err.message, 'error');
   }
 }
 
@@ -5041,7 +5185,7 @@ function renderItemsTable() {
     const cost = Number(i.avg_cost) || 0;
     const sell = Number(i.default_sell_price) || 0;
     const isLoss = sell > 0 && cost > 0 && sell < cost;
-    const marginPct = sell > 0 && cost > 0 ? (((sell - cost) / sell) * 100).toFixed(1) : null;
+    const marginPct = marginPercent(cost, sell);
 
     return `
       <tr class="hover:bg-neutral-50">
@@ -5390,7 +5534,6 @@ if (typeof onTxTypeChange === 'function') {
   onTxTypeChange = function () {
     _origOnTxTypeShip();
     toggleShippingFormBox();
-    recalcGrandTotal();
   };
 }
 
@@ -5630,10 +5773,12 @@ async function startEditTransaction(txId) {
   if (tx.type === 'ADJUSTMENT' && !userCanAccessTab('stockopname')) {
     return showToast('Anda tidak memiliki akses Stock Opname.', 'error');
   }
+  if (!tx.updated_at) return showToast('Versi nota tidak tersedia. Muat ulang riwayat sebelum mengedit.', 'error');
   const details = tx.transaction_items;
+  document.dispatchEvent(new Event('tx-draft-reset'));
   window._editingTxId = txId;
   window._editingTxOrig = tx;
-  window._editingTxUpdatedAt = tx.updated_at || null;
+  window._editingTxUpdatedAt = tx.updated_at;
 
   // Isi header transaksi
   document.getElementById('tx-type').value = tx.type || 'IN';
@@ -5680,9 +5825,10 @@ async function startEditTransaction(txId) {
       onCartItemChange(row.id);
 
       const qtyInput = row.querySelector('.cart-qty');
-      qtyInput.value = d.input_qty ?? d.base_qty ?? 1;
+      qtyInput.value = historicalQuantity(d, tx.type);
 
       row.querySelector('.cart-subtotal').value = d.subtotal ?? 0;
+      selectHistoricalUnit(row);
       recalcRow(row.id, false);
     });
   }
@@ -5759,7 +5905,8 @@ function ensureItemPriceRefBox() {
   return box;
 }
 
-window.applyRefSellPrice = function (priceVal) {
+let referenceRequest = 0;
+function applyRefSellPrice(priceVal) {
   const { sellInput } = findItemModalAndSellInput();
   if (!sellInput) return;
   sellInput.value = Math.round(Number(priceVal) || 0);
@@ -5769,14 +5916,17 @@ window.applyRefSellPrice = function (priceVal) {
 };
 
 async function loadItemSellPriceHistory(itemId) {
-  if (!canViewPrices() || document.getElementById('item-id').value !== (itemId || '')) return;
+  if (document.getElementById('item-id').value !== (itemId || '')) return;
+  const request = ++referenceRequest;
   const generation = itemModalGeneration;
+  const active = () => request === referenceRequest && generation === itemModalGeneration &&
+    document.getElementById('item-id').value === itemId && canViewPrices() &&
+    !document.getElementById('modal-item').classList.contains('hidden');
   const box = ensureItemPriceRefBox();
   if (!box) return;
-
-  if (!itemId) {
+  box.replaceChildren();
+  if (!itemId || !active()) {
     box.classList.add('hidden');
-    box.innerHTML = '';
     return;
   }
 
@@ -5794,7 +5944,7 @@ async function loadItemSellPriceHistory(itemId) {
       .order('created_at', { ascending: false })
       .limit(15);
 
-    if (generation !== itemModalGeneration) return;
+    if (!active()) return;
     if (error) throw error;
 
     const itemObj = (state.items || []).find(i => i.id === itemId);
@@ -5851,7 +6001,7 @@ async function loadItemSellPriceHistory(itemId) {
               <div class="font-bold text-neutral-900">${formatRupiah(pricePerBase)}<span class="font-normal text-[10px] text-neutral-500">/${escapeHtml(baseUnit)}</span></div>
               ${unitNote ? `<div class="text-[10px]">${unitNote}</div>` : ''}
             </div>
-            <button type="button" onclick="applyRefSellPrice(${pricePerBase})" class="px-2 py-1 text-[10px] font-mono font-semibold border border-neutral-800 bg-white hover:bg-neutral-900 hover:text-white rounded transition-colors">
+            <button type="button" data-ref-price="${pricePerBase}" class="px-2 py-1 text-[10px] font-mono font-semibold border border-neutral-800 bg-white hover:bg-neutral-900 hover:text-white rounded transition-colors">
               Pakai
             </button>
           </div>
@@ -5868,8 +6018,13 @@ async function loadItemSellPriceHistory(itemId) {
       </div>
       <div>${listHtml}</div>
     `;
+    box.querySelectorAll('[data-ref-price]').forEach(button => {
+      button.addEventListener('click', () => {
+        if (active() && button.isConnected) applyRefSellPrice(button.dataset.refPrice);
+      });
+    });
   } catch (err) {
-    if (generation !== itemModalGeneration) return;
+    if (!active()) return;
     box.innerHTML = `
       <div class="font-mono text-[10px] text-red-600">
         Gagal memuat referensi harga: ${escapeHtml(err.message)}
@@ -5878,45 +6033,48 @@ async function loadItemSellPriceHistory(itemId) {
   }
 }
 
-if (typeof openItemModal === 'function') {
-  const _origOpenItemModalRef = openItemModal;
-  openItemModal = function (itemId = null) {
-    const res = _origOpenItemModalRef(itemId);
-    setTimeout(() => loadItemSellPriceHistory(itemId), 40);
-    return res;
-  };
-}
 // ==========================================
 // 24. AUTO-RECALL HARGA KHUSUS PER CUSTOMER (DARI NOTA KELUAR TERAKHIR)
 // ==========================================
 window._partnerLastPrices = Object.create(null);
 window._partnerPricePromises = Object.create(null);
 let partnerPriceSequence = 0;
+let partnerLoadSequence = 0;
+
+function partnerCacheKey(partnerId) {
+  return JSON.stringify([getActiveCompanyId(), partnerId]);
+}
 
 function invalidatePartnerPrices(...ids) {
   for (const id of ids) {
     if (!id) continue;
-    delete window._partnerLastPrices[id];
-    delete window._partnerPricePromises[id];
+    const key = partnerCacheKey(id);
+    delete window._partnerLastPrices[key];
+    delete window._partnerPricePromises[key];
     if (document.getElementById('tx-partner').value === id) partnerPriceSequence++;
   }
 }
 
 function loadPartnerLastPrices(partnerId, forceRefresh = false) {
-  if (!partnerId) return Promise.resolve({});
+  if (!partnerId || !getActiveCompanyId()) return Promise.resolve({});
+  const key = partnerCacheKey(partnerId);
   const pending = window._partnerPricePromises;
-  if (pending[partnerId]) return pending[partnerId];
-  if (!forceRefresh && window._partnerLastPrices[partnerId]) {
-    return Promise.resolve(window._partnerLastPrices[partnerId]);
-  }
-  const request = fetchPartnerPrices(partnerId).then(map => {
-    if (pending[partnerId] === request && map) window._partnerLastPrices[partnerId] = map;
+  if (forceRefresh) invalidatePartnerPrices(partnerId);
+  if (pending[key]) return pending[key].promise;
+  if (window._partnerLastPrices[key]) return Promise.resolve(window._partnerLastPrices[key]);
+
+  const sequence = ++partnerLoadSequence;
+  const current = () => pending === window._partnerPricePromises && pending[key]?.sequence === sequence &&
+    key === partnerCacheKey(partnerId);
+  const promise = fetchPartnerPrices(partnerId).then(map => {
+    if (!current()) return null;
+    if (map) window._partnerLastPrices[key] = map;
     return map;
   }).finally(() => {
-    if (pending[partnerId] === request) delete pending[partnerId];
+    if (current()) delete pending[key];
   });
-  pending[partnerId] = request;
-  return request;
+  pending[key] = { sequence, promise };
+  return promise;
 }
 
 async function fetchPartnerPrices(partnerId, itemIds = null) {
@@ -6001,28 +6159,30 @@ function refreshPartnerPrices() {
   const rows = document.querySelectorAll('#cart-rows .cart-row');
   for (const row of rows) {
     clearPartnerPrice(row);
-    if (!row.dataset.historicalUnit) autoFillRowPrice(row.id);
+    if (!historicalLine(row)) autoFillRowPrice(row.id);
   }
+  recalcGrandTotal();
   return Promise.all(Array.from(rows, recallRowPrice));
 }
 
 async function recallRowPrice(row) {
   const sequence = partnerPriceSequence;
   const partnerId = document.getElementById('tx-partner').value;
-  if (!canRecallPrice(partnerId, sequence) || row.dataset.manualPrice === '1' || row.dataset.historicalUnit) return true;
+  if (!canRecallPrice(partnerId, sequence) || row.dataset.manualPrice === '1' || historicalLine(row)) return true;
   const itemId = row.querySelector('.cart-item').value;
   const unit = row.querySelector('.cart-unit').value;
   const version = String(Number(row.dataset.priceVersion || 0) + 1);
   row.dataset.priceVersion = version;
   if (!itemId) return true;
   if (contractPrice(itemId, partnerId, unit.split('|')[1]) === null) {
-    const map = window._partnerLastPrices[partnerId] || await loadPartnerLastPrices(partnerId);
+    const map = window._partnerLastPrices[partnerCacheKey(partnerId)] || await loadPartnerLastPrices(partnerId);
     if (!map) return false;
   }
   if (!canRecallPrice(partnerId, sequence) || !row.isConnected ||
       row.dataset.priceVersion !== version || row.querySelector('.cart-item').value !== itemId ||
       row.querySelector('.cart-unit').value !== unit) return false;
   autoFillRowPrice(row.id);
+  recalcGrandTotal();
   return true;
 }
 
@@ -6063,11 +6223,14 @@ async function copyInTransaction(txId) {
 
   // Jika form belum di mode KELUAR, pindah ke KELUAR dan bersihkan keranjang lama
   if (typeEl && typeEl.value !== 'OUT') {
+    if (cartHasContent() && !confirm('Ganti ke Stok Keluar dan ganti isi keranjang dengan barang dari nota ini?')) return;
     resetCart();
     container.replaceChildren();
+    document.getElementById('tx-partner').value = '';
     document.getElementById('tx-date').value = getLocalDateString();
     typeEl.value = 'OUT';
-    typeEl.dispatchEvent(new Event('change', { bubbles: true }));
+    onTxTypeChange();
+    toggleARFormBox();
   } else if (container) {
     // Jika sudah di mode KELUAR (gabung beberapa toko), hapus baris kosong saja
     container.querySelectorAll('.cart-row').forEach(r => {
@@ -6087,13 +6250,13 @@ async function copyInTransaction(txId) {
     if (!sel.value || !state.items.some(item => item.id === d.item_id)) {
       missing++;
       markMissingItem(row);
-      row.querySelector('.cart-qty').value = d.input_qty ?? Math.abs(d.base_qty);
+      row.querySelector('.cart-qty').value = historicalQuantity(d, tx.type);
       return;
     }
     onCartItemChange(row.id);
 
     const qtyInput = row.querySelector('.cart-qty');
-    const qtyVal = Number(d.input_qty ?? Math.abs(d.base_qty)) || 1;
+    const qtyVal = historicalQuantity(d, tx.type);
     if (qtyInput) qtyInput.value = qtyVal;
 
     const unitSel = row.querySelector('.cart-unit');
